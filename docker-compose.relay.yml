@@ -243,8 +243,16 @@ services:
       - ${MAXMIND_DB_PATH:-/var/opt/magma/maxmind}:/var/opt/magma/maxmind:ro
     environment:
       !!merge <<: *relay-env
+      RELAY_SERVICE303_ADDR: ${RELAY_SERVICE303_ADDR:-:50053}
+      RELAY_SERVICE303_NAME: ${RELAY_SERVICE303_NAME:-t3c-daemon}
       CADDY_ADMIN: ""
       DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@host.docker.internal:5432/${POSTGRES_DB:-multicast}"
+    networks:
+      relay:
+        aliases:
+          - control-proxy
+          - t3c-daemon
+          - relay-caddy
     depends_on:
       - postgres
     profiles:
