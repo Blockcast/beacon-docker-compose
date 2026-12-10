@@ -243,15 +243,17 @@ services:
       - ${MAXMIND_DB_PATH:-/var/opt/magma/maxmind}:/var/opt/magma/maxmind:ro
     environment:
       !!merge <<: *relay-env
-      RELAY_SERVICE303_ADDR: ${RELAY_SERVICE303_ADDR:-:50053}
-      RELAY_SERVICE303_NAME: ${RELAY_SERVICE303_NAME:-t3c-daemon}
+      # Caddy has its own Service303 identity. ATS/t3c-daemon keeps :50053;
+      # keeping these separate prevents metricsd from attributing Caddy state
+      # to the ATS supervisor when the Compose backend is switched to caddy.
+      RELAY_SERVICE303_ADDR: ${RELAY_SERVICE303_ADDR:-:50058}
+      RELAY_SERVICE303_NAME: ${RELAY_SERVICE303_NAME:-relay-caddy}
       CADDY_ADMIN: ""
       DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@host.docker.internal:5432/${POSTGRES_DB:-multicast}"
     networks:
       relay:
         aliases:
           - control-proxy
-          - t3c-daemon
           - relay-caddy
     depends_on:
       - postgres
