@@ -5,7 +5,13 @@
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.relay.yml --profile <backend> up
 #   Backends: ats (default), varnish, caddy
-#   Add --profile multicast for the standalone multicast service (ats / varnish only).
+#   For the standalone multicast service (ats / varnish only) add
+#   --profile managed --profile multicast, on `down` too.
+#
+# compose_manager never recreates blockcastd. After an update that changes its
+# settings (Service303 socket addresses, certbot or listener variables), run once
+# on the host, with the profiles you use:
+#   docker compose -f docker-compose.yml -f docker-compose.relay.yml --profile <backend> up -d blockcastd
 
 # -- Shared fragments --------------------------------------------------------
 
@@ -74,9 +80,9 @@ x-relay-cache: &relay-cache
     relay:
       aliases:
         - control-proxy
-        # service_registry name blockcastd's metricsd polls for the relay's
-        # Service303 (:50053): t3c-daemon on ATS/Varnish, the service303 app
-        # on Caddy. BLO-51838.
+        # service_registry name blockcastd's metricsd polls for Service303 on
+        # ATS/Varnish (t3c-daemon:50053). relay-caddy replaces these aliases
+        # and serves :50058. BLO-51838.
         - t3c-daemon
   ports:
     - "80:80"
@@ -97,7 +103,7 @@ x-managed: &managed
   # `up -d <svc>` from INSIDE blockcastd; with that edge, any change to
   # blockcastd's own block makes compose recreate blockcastd as a diverged
   # dependency, which stops the container compose is running in and leaves
-  # blockcastd Exited(137) (BLO-51855, .github/workflows/blockcastd-self-recreate.yml).
+  # blockcastd Exited(137) (BLO-51855; beacon-docker-compose's blockcastd-self-recreate.yml).
 
 # -- Services ----------------------------------------------------------------
 
@@ -454,7 +460,8 @@ services:
       CAST_TLS_CERT: ${CAST_TLS_CERT:-/var/opt/magma/certs/gateway.crt}
       CAST_TLS_KEY: ${CAST_TLS_KEY:-/var/opt/magma/certs/gateway.key}
       CAST_HOST_NETWORK: "true"
-      CAST_SERVICE303_LISTEN_ADDR: ${CAST_SERVICE303_LISTEN_ADDR:-unix:/run/cast-s303/s303.sock}
+      # Not overridable: blockcastd dials this socket.
+      CAST_SERVICE303_LISTEN_ADDR: unix:/run/cast-s303/s303.sock
       CAST_RESTART_ON_FAILURE: ${CAST_RESTART_ON_FAILURE:-true}
       CAST_RESTART_DELAY: ${CAST_RESTART_DELAY:-5}
       CAST_MAX_RESTARTS: ${CAST_MAX_RESTARTS:-0}
@@ -593,7 +600,7 @@ services:
       # volume, reachable only by blockcastd (both uid 999).
       # Needs amtr built from linux-amt >= dba55def (BLO-51855).
       SERVICE303_ENABLED: ${AMT_SERVICE303_ENABLED:-true}
-      SERVICE303_ADDR: ${AMT_SERVICE303_ADDR:-unix:/app/data/s303.sock}
+      SERVICE303_ADDR: unix:/app/data/s303.sock # not overridable: blockcastd dials it
     labels:
       !!merge <<: *labels
       service.type: "amt-relay"

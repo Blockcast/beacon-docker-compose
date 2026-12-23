@@ -5,7 +5,7 @@
 #
 # Usage:
 #   docker compose up -d                    # Start core services
-#   docker compose --profile managed up -d  # Start all services (for testing)
+#   docker compose --profile managed up -d  # Start the other core services (for testing)
 #
 # For relay services (cache, Cast, TR, TM, AMT, MoQ, multicast), see docker-compose.relay.yml
 
@@ -62,6 +62,7 @@ services:
     # Off unless GATEWAY_CERTBOT_ENABLED=true in .env; LE_ZONE and
     # CERTIFIER_ACME_ENDPOINT are then both required — the scheduler refuses to
     # start without them rather than looping against an unsatisfiable config.
+    # Changing these needs a manual `up -d blockcastd` (see docker-compose.relay.yml).
     environment:
       GATEWAY_LISTENER_IPV4: ${GATEWAY_LISTENER_IPV4:-}
       GATEWAY_LISTENER_IPV6: ${GATEWAY_LISTENER_IPV6:-}
