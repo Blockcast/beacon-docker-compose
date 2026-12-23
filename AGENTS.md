@@ -15,6 +15,12 @@ merge here and every enrolled gateway. A manifest that does not parse does not
 break one service — it stops the gateway reconciling at all, because every
 compose verb fails on it.
 
+## magma is the source of both manifests
+
+Change `cdn/gateway/docker/` in `Blockcast/magma` first, then make the same change here. A release
+there copies both files here (stable over `main`, beta over `develop`). It refuses to run if that
+would undo a change made on that branch since its last release (BLO-65265).
+
 ## What `main` enforces
 
 Read 2026-10-04. Re-read before relying on it; protection settings drift. Two
