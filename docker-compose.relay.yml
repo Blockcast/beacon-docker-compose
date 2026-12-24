@@ -676,7 +676,7 @@ services:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
     environment:
       DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@127.0.0.1:5432/${POSTGRES_DB:-multicast}"
-      TO_URL: ${TO_URL:-https://to.infra.blockcast.net}
+      TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
     labels:
       !!merge <<: *labels
       service.type: "multicast"
