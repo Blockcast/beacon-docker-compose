@@ -120,11 +120,14 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=ci-gw" \
             -keyout "$C/gateway.key" -out "$C/gateway.crt" 2>/dev/null
           chmod 0644 "$C/gateway.key" "$C/gateway.crt"
-          IMAGE_VERSION="$CAST_TAG" docker compose $FILES --profile managed up -d --no-deps cast
+          # Stub Traffic Ops: the kernel accepts the connection and nothing
+          # answers, so cast waits in login with Service303 up. The real TO
+          # rejects this cert at once and cast exits (BLO-65631).
+          python3 -c 'import socket,time; s=socket.create_server(("127.0.0.1",18443)); time.sleep(600)' &
+          TO_URL=https://127.0.0.1:18443 IMAGE_VERSION="$CAST_TAG" docker compose $FILES --profile managed up -d --no-deps cast
           docker image inspect "blockcast/cast:$CAST_TAG" --format 'image {{index .RepoDigests 0}}'
           printf '\0\0\0\0\0' > /tmp/void
-          # cast has no TO here and may restart; Service303 binds before TO
-          # login, so retry until a call lands on a live socket.
+          # Service303 binds before TO login; retry until the socket is up.
           info=""
           for i in $(seq 1 45); do
             info=$(docker run --rm --user 999:999 -v "$CVOL:/run/cast-s303" \
