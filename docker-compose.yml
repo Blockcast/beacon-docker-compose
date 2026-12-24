@@ -83,6 +83,28 @@ services:
       managed: "true"
       service.type: "beacond"
 
+  # Proof-of-bandwidth (BLO-66007). Challengers send UDP to 56783 on the node;
+  # a router in front of it must forward that port. Behind one public IP only the
+  # node it is forwarded to can be proven as a prover: the others measure 0 and
+  # their claim fails. Publish nothing else: pob's gRPC (60019) has no caller
+  # check and sends UDP to any address it is given. blockcastd reaches it over
+  # the compose network. It is the one published container here, so it gets the
+  # gateway certs only: no root, no Docker socket.
+  pob:
+    <<: *service
+    container_name: pob
+    command: /usr/bin/pob -logtostderr=true -v=0
+    profiles: [managed]
+    user: "999:999"
+    volumes:
+      - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
+    ports:
+      - "56783:56783/udp"
+    labels:
+      blockcast.node: "true"
+      managed: "true"
+      service.type: "pob"
+
   # Dynamic relay services (cache, Cast, TR, TM, AMT, MoQ, multicast) are defined
   # in docker-compose.relay.yml with profile-based backend selection.
   # Use: docker compose -f docker-compose.yml -f docker-compose.relay.yml --profile <backend> up

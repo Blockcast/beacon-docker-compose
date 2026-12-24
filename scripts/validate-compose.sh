@@ -153,6 +153,23 @@ restart_audit() { # restart_audit <label>   -- resolved JSON on stdin
       end'
 }
 
+# --- PoB publish audit ------------------------------------------------------
+# BLO-66007. A prover needs UDP 56783 published; pob's gRPC ports (60019, 60091)
+# have no caller check and must never be.
+pob_audit() {
+  jq -r --arg label "$1" '
+    (.services.pob // null) as $pob
+    | (if $pob == null then "FAIL  [\($label)] no pob service"
+       elif [$pob.ports[]? | "\(.published):\(.target)/\(.protocol)"] != ["56783:56783/udp"]
+       then "FAIL  [\($label)] pob must publish 56783:56783/udp and nothing else"
+       elif $pob.network_mode == "host"
+       then "FAIL  [\($label)] pob on the host network publishes its gRPC ports"
+       else empty end),
+      (.services | to_entries[] | .key as $svc | .value.ports[]?
+       | select(.target == 60019 or .target == 60091)
+       | "FAIL  [\($label)] \($svc) publishes pob gRPC port \(.target)")'
+}
+
 # --- Run --------------------------------------------------------------------
 check() { # check <label>   -- label is a space-separated profile set
   local label="$1"
@@ -229,6 +246,17 @@ check() { # check <label>   -- label is a space-separated profile set
   if [[ -n "$audit" ]]; then
     printf '%b\n' "$audit"
     return 1
+  fi
+  # pob is in the managed profile, which the gateway always computes.
+  if [[ " $label " == *" managed "* ]]; then
+    if ! audit=$(pob_audit "$label" <<<"$resolved"); then
+      echo "FAIL  [$label] the pob publish audit did not run"
+      return 1
+    fi
+    if [[ -n "$audit" ]]; then
+      echo "$audit"
+      return 1
+    fi
   fi
 
   echo "ok    [$label]"
