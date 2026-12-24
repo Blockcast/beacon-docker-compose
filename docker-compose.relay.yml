@@ -9,6 +9,8 @@
 #   --profile managed (multicast adds --profile multicast), on `down` too. Then
 #   name the services, e.g. `up -d blockcastd relay multicast` (or relay-varnish,
 #   relay-caddy): a bare `up` also starts traffic-monitor on the cache's port 443.
+#   With MAXMIND_SYNC_URL set, name maxmind-sync too (compose_manager, where it
+#   reconciles, stops it again).
 #
 # compose_manager never applies compose changes to blockcastd (its self-update
 # copies the old container's settings). After an update that changes them
@@ -16,11 +18,13 @@
 # host, as the user whose ~/.blockcast the gateway mounts: under any other HOME,
 # sudo's included, blockcastd comes back with empty certs and identity.
 #   cd ~/.blockcast/compose &&
-#   { [ ! -d .compose-current ] || sudo cp .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; } &&
-#   docker compose -p "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd)" \
+#   p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd) && [ -n "$p" ] &&
+#   { [ ! -d .compose-current ] || sudo cp --backup=numbered .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; } &&
+#   docker compose -p "$p" \
 #     -f docker-compose.yml -f docker-compose.relay.yml \
 #     --profile managed --profile <backend> up -d blockcastd
 # The cp replaces the root files with the ones compose_manager last installed.
+# Your own edits to them are not carried over; they stay in the *.~1~ backups.
 # Add `-f docker-compose.override.yml` after the relay file if you have one.
 # Do not point -f into .compose-current/: compose_manager's migration check needs
 # blockcastd's compose files to sit directly in .blockcast/compose.
