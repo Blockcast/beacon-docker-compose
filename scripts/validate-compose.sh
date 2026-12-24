@@ -154,17 +154,35 @@ restart_audit() { # restart_audit <label>   -- resolved JSON on stdin
 }
 
 # --- PoB publish audit ------------------------------------------------------
-# BLO-66007. A prover needs UDP 56783 published; pob's gRPC ports (60019, 60091)
-# have no caller check and must never be.
+# BLO-66007. A prover needs UDP 56783 published on every host address; pob's gRPC
+# ports (60019, 60091) have no caller check and must never be. pob is the one
+# published container, so no root and no mount but the read-only certs. It
+# reports through control-proxy, which a relay backend provides only as a network
+# alias, so pob must be on that network.
 pob_audit() {
   jq -r --arg label "$1" '
     (.services.pob // null) as $pob
     | (if $pob == null then "FAIL  [\($label)] no pob service"
-       elif [$pob.ports[]? | "\(.published):\(.target)/\(.protocol)"] != ["56783:56783/udp"]
-       then "FAIL  [\($label)] pob must publish 56783:56783/udp and nothing else"
-       elif $pob.network_mode == "host"
-       then "FAIL  [\($label)] pob on the host network publishes its gRPC ports"
-       else empty end),
+       else
+         (if [$pob.ports[]? | "\(.host_ip // ""):\(.published):\(.target)/\(.protocol)"]
+             != [":56783:56783/udp"]
+          then "FAIL  [\($label)] pob must publish 56783:56783/udp on every address and nothing else"
+          else empty end),
+         (if $pob.network_mode == "host"
+          then "FAIL  [\($label)] pob on the host network publishes its gRPC ports"
+          else empty end),
+         (if $pob.user != "999:999"
+          then "FAIL  [\($label)] pob must run as 999:999"
+          else empty end),
+         (if [$pob.volumes[]? | "\(.target):\(.read_only // false)"] != ["/var/opt/magma/certs:true"]
+          then "FAIL  [\($label)] pob may mount only the certs, read-only"
+          else empty end),
+         (.services | to_entries[] | select(.key != "control-proxy")
+          | .value.networks // {} | to_entries[]
+          | select(.value.aliases // [] | index("control-proxy"))
+          | .key as $net | select(($pob.networks // {}) | has($net) | not)
+          | "FAIL  [\($label)] pob is not on \($net), where control-proxy resolves")
+       end),
       (.services | to_entries[] | .key as $svc | .value.ports[]?
        | select(.target == 60019 or .target == 60091)
        | "FAIL  [\($label)] \($svc) publishes pob gRPC port \(.target)")'
