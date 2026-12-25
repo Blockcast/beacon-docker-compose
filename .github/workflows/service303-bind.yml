@@ -100,11 +100,13 @@ jobs:
               -sS -v --http2-prior-knowledge --unix-socket /run/amt-s303/s303.sock -o /dev/null \
               -H 'content-type: application/grpc' -H 'te: trailers' \
               --data-binary @/void "http://localhost/magma.orc8r.Service303/$1" 2>&1 \
-              | grep -i 'grpc-status' | tail -1 || true
+              | { grep -i 'grpc-status' || true; } | tail -1
           }
-          info=$(call GetServiceInfo); echo "GetServiceInfo: $info"
+          info=$(call GetServiceInfo) || { echo "FAIL: GetServiceInfo (exit $?): $info"; exit 1; }
+          echo "GetServiceInfo: $info"
           echo "$info" | grep -q 'grpc-status: 0' || { echo "FAIL: GetServiceInfo"; exit 1; }
-          stop=$(call StopService); echo "StopService: $stop"
+          stop=$(call StopService) || { echo "FAIL: StopService (exit $?): $stop"; exit 1; }
+          echo "StopService: $stop"
           echo "$stop" | grep -q 'grpc-status: 7' || { echo "FAIL: StopService not refused"; exit 1; }
           sleep 3
           # RestartCount too: Running stays true through a policy restart.
