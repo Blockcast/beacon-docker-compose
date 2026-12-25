@@ -143,6 +143,9 @@ jobs:
           echo "$info" | grep -q 'grpc-status: 0' || { echo "FAIL: cast GetServiceInfo over the socket"; docker logs cast 2>&1 | tail -40; exit 1; }
           sudo ss -ltnp | tee /tmp/ss-cast
           if grep -q ':50054 ' /tmp/ss-cast; then echo "FAIL: something listens on 50054"; exit 1; fi
+          # A dead cast listens on nothing. RestartCount too: Running stays true through a policy restart.
+          state=$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' cast)
+          [ "$state" = 'true 0' ] || { echo "FAIL: cast exited or restarted (running, restarts: $state)"; exit 1; }
 
       - name: cast logs
         if: failure()
