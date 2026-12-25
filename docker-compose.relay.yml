@@ -19,12 +19,14 @@
 # sudo's included, blockcastd comes back with empty certs and identity.
 #   cd ~/.blockcast/compose &&
 #   p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd) && [ -n "$p" ] &&
-#   { [ ! -d .compose-current ] || sudo cp --backup=numbered --preserve=mode .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; } &&
+#   { [ ! -d .compose-current ] ||
+#     { sudo tar -cf "compose-backup-$(date +%s).tar" docker-compose.yml docker-compose.relay.yml &&
+#       sudo install -m 0644 .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; }; } &&
 #   docker compose -p "$p" \
 #     -f docker-compose.yml -f docker-compose.relay.yml \
 #     --profile managed --profile <backend> up -d blockcastd
-# The cp replaces the root files with the ones compose_manager last installed.
-# Your own edits to them are not carried over; they stay in the *.~1~ backups.
+# The install replaces the root files with the ones compose_manager last installed.
+# Your own edits to them are not carried over; they stay in compose-backup-*.tar.
 # Add `-f docker-compose.override.yml` after the relay file if you have one.
 # Do not point -f into .compose-current/: compose_manager's migration check needs
 # blockcastd's compose files to sit directly in .blockcast/compose.
