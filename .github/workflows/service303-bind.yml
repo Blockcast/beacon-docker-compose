@@ -107,7 +107,9 @@ jobs:
           stop=$(call StopService); echo "StopService: $stop"
           echo "$stop" | grep -q 'grpc-status: 7' || { echo "FAIL: StopService not refused"; exit 1; }
           sleep 3
-          [ "$(docker inspect -f '{{.State.Running}}' relay-amt-relay)" = true ]
+          # RestartCount too: Running stays true through a policy restart.
+          state=$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' relay-amt-relay)
+          [ "$state" = 'true 0' ] || { echo "FAIL: amt-relay exited or restarted (running, restarts: $state)"; exit 1; }
           docker run --rm -v "$VOL:/s:ro" alpine test -S /s/s303.sock || { echo "FAIL: socket gone after StopService"; exit 1; }
 
       - name: cast serves Service303 on the socket, not on 50054
