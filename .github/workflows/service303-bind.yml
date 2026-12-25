@@ -100,7 +100,7 @@ jobs:
               -sS -v --http2-prior-knowledge --unix-socket /run/amt-s303/s303.sock -o /dev/null \
               -H 'content-type: application/grpc' -H 'te: trailers' \
               --data-binary @/void "http://localhost/magma.orc8r.Service303/$1" 2>&1 \
-              | grep -i 'grpc-status' | tail -1
+              | grep -i 'grpc-status' | tail -1 || true
           }
           info=$(call GetServiceInfo); echo "GetServiceInfo: $info"
           echo "$info" | grep -q 'grpc-status: 0' || { echo "FAIL: GetServiceInfo"; exit 1; }
