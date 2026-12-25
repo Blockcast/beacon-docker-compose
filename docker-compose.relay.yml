@@ -19,7 +19,7 @@
 # sudo's included, blockcastd comes back with empty certs and identity.
 #   cd ~/.blockcast/compose &&
 #   p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd) && [ -n "$p" ] &&
-#   { [ ! -d .compose-current ] || sudo cp --backup=numbered .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; } &&
+#   { [ ! -d .compose-current ] || sudo cp --backup=numbered --preserve=mode .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; } &&
 #   docker compose -p "$p" \
 #     -f docker-compose.yml -f docker-compose.relay.yml \
 #     --profile managed --profile <backend> up -d blockcastd
@@ -54,7 +54,7 @@ x-relay-env: &relay-env
   #
   # CDNILOG_ENDPOINT is now set explicitly — this is the writer half of the
   # branch-4 cutover, https://paperclip.blockcast.net/BLO/issues/BLO-30503.
-  # It is a deliberate behavioural no-op: "blockcastd:50052" is byte-identical
+  # It is a deliberate behavioral no-op: "blockcastd:50052" is byte-identical
   # to fallbackCDNiLogEndpoint in trafficcontrol's blockcast/cdnilog/module.go,
   # so the resolved endpoint is unchanged on every relay. What changes is only
   # which of the plugin's four sources supplies it — branch 2 (this variable)
@@ -213,7 +213,7 @@ services:
     # cache-init is already idempotent across restarts (luks.CloseOrphans then
     # luks.Prepare on every start).
     #
-    # One behavioural change this buys, stated so it is not a surprise: while
+    # One behavioral change this buys, stated so it is not a surprise: while
     # the budget is unspent the container sits `restarting` rather than
     # `exited`, so compose's service_healthy wait for relay no longer aborts
     # fast on "container relay-cache-init exited (2)" (pkg/compose:
