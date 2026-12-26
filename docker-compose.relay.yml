@@ -5,6 +5,31 @@
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.relay.yml --profile <backend> up
 #   Backends: ats (default), varnish, caddy
+#   caddy, and the standalone multicast service (ats / varnish only), also need
+#   --profile managed (multicast adds --profile multicast), on `down` too. Then
+#   name the services, e.g. `up -d blockcastd relay multicast` (or relay-varnish,
+#   relay-caddy): a bare `up` also starts traffic-monitor on the cache's port 443.
+#   With MAXMIND_SYNC_URL set, name maxmind-sync too (compose_manager, where it
+#   reconciles, stops it again).
+#
+# compose_manager never applies compose changes to blockcastd (its self-update
+# copies the old container's settings). After an update that changes them
+# (Service303 socket addresses, certbot or listener variables), run once on the
+# host, as the user whose ~/.blockcast the gateway mounts: under any other HOME,
+# sudo's included, blockcastd comes back with empty certs and identity.
+#   cd ~/.blockcast/compose &&
+#   p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd) && [ -n "$p" ] &&
+#   { [ ! -d .compose-current ] ||
+#     { sudo tar -cf "compose-backup-$(date +%s).tar" docker-compose*.yml &&
+#       sudo install -m 0644 .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; }; } &&
+#   docker compose -p "$p" \
+#     -f docker-compose.yml -f docker-compose.relay.yml \
+#     --profile managed --profile <backend> up -d blockcastd
+# The install replaces the root files with the ones compose_manager last installed.
+# Your own edits to them are not carried over; they stay in compose-backup-*.tar.
+# Add `-f docker-compose.override.yml` after the relay file if you have one.
+# Do not point -f into .compose-current/: compose_manager's migration check needs
+# blockcastd's compose files to sit directly in .blockcast/compose.
 
 # -- Shared fragments --------------------------------------------------------
 
@@ -18,7 +43,10 @@ x-logging: &default-logging
 
 # Common environment for Traffic Ops-connected services
 x-relay-env: &relay-env
-  TO_URL: ${TO_URL:-https://to.infra.blockcast.net}
+  # TO_URL defaults to the TO origin, not CDN-fronted to.infra: the CDN hop
+  # re-originates TLS and drops the gateway client cert, so cert logins fail
+  # with "username and password are required" (BLO-57700 / BLO-57764).
+  TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
   TLD_DOMAIN: ${TLD_DOMAIN:-test.bcast.id}
   CDN_NAME: ${CDN_NAME:-public}
   GATEWAY_LISTENER_IPV4: ${GATEWAY_LISTENER_IPV4:-}
@@ -26,17 +54,32 @@ x-relay-env: &relay-env
   # Default cdnilog → blockcastd over plaintext gRPC. Override CDNILOG_INSECURE
   # to "false" only if a TLS endpoint is in use.
   #
-  # CDNILOG_ENDPOINT is set explicitly — writer half of the branch-4 cutover,
-  # https://paperclip.blockcast.net/BLO/issues/BLO-30503. Deliberate behavioural
-  # no-op: "blockcastd:50052" is byte-identical to fallbackCDNiLogEndpoint in
-  # trafficcontrol's blockcast/cdnilog/module.go, so the resolved endpoint is
-  # unchanged; only the source changes, which is what lets that fallback be
-  # deleted in https://paperclip.blockcast.net/BLO/issues/BLO-30504.
+  # CDNILOG_ENDPOINT is now set explicitly — this is the writer half of the
+  # branch-4 cutover, https://paperclip.blockcast.net/BLO/issues/BLO-30503.
+  # It is a deliberate behavioral no-op: "blockcastd:50052" is byte-identical
+  # to fallbackCDNiLogEndpoint in trafficcontrol's blockcast/cdnilog/module.go,
+  # so the resolved endpoint is unchanged on every relay. What changes is only
+  # which of the plugin's four sources supplies it — branch 2 (this variable)
+  # instead of branch 4 (the hardcoded fallback) — which is what lets that
+  # fallback be deleted in
+  # https://paperclip.blockcast.net/BLO/issues/BLO-30504 without any relay
+  # losing endpoint resolution. Changing the *value* here is a different and
+  # riskier change than this one; it needs its own conversation.
   #
-  # It is NOT resolved from service_registry.yml, as this comment previously
-  # said — nothing mounts a registry into /etc/magma/configs here. Corrected on
-  # the code side by merged Blockcast/trafficcontrol#1506; measurement in
-  # https://paperclip.blockcast.net/BLO/issues/BLO-28895.
+  # It is NOT resolved from service_registry.yml, and never was. Two facts
+  # close that branch, each checkable from source:
+  #   - nothing mounts a registry here — relay-caddy's volumes below are certs
+  #     and the MaxMind DB, and the x-relay-cache anchor carries no volumes;
+  #   - it is not baked into the image either — trafficcontrol's
+  #     Dockerfile.relay-base installs only control_proxy.yml into
+  #     /etc/magma/configs, and relay-caddy's runtime stage is FROM relay-base.
+  #     (The caddy RPM's registry copy in caddy.spec is commented out, and
+  #     targets /etc/magma rather than /etc/magma/configs in any case.)
+  # That false belief is corrected on the code side by merged
+  # Blockcast/trafficcontrol#1506; the cross-topology measurement behind it is
+  # recorded in https://paperclip.blockcast.net/BLO/issues/BLO-21191 (ruling
+  # https://paperclip.blockcast.net/BLO/issues/BLO-28895) — do not restate the
+  # registry path as live without re-measuring it.
   CDNILOG_ENDPOINT: ${CDNILOG_ENDPOINT:-blockcastd:50052}
   CDNILOG_INSECURE: ${CDNILOG_INSECURE:-true}
 
@@ -55,11 +98,9 @@ x-relay-cache: &relay-cache
     relay:
       aliases:
         - control-proxy
-        # Base service_registry.yml (every image stage, incl. prod :stable) names
-        # t3c-daemon:50053. On compose t3c-daemon runs inside the relay-ats
-        # container, so give it that DNS name here instead of baking a compose-only
-        # registry module into the image (BLO-47646). metricsd polling of it is
-        # already gated on the relay dynamic service (blockcastd.yml).
+        # service_registry name blockcastd's metricsd polls for Service303 on
+        # ATS/Varnish (t3c-daemon:50053). relay-caddy replaces these aliases
+        # and serves :50058. BLO-51838.
         - t3c-daemon
   ports:
     - "80:80"
@@ -76,8 +117,11 @@ x-managed: &managed
   restart: unless-stopped
   logging: *default-logging
   profiles: [managed]
-  depends_on:
-    - blockcastd
+  # No depends_on: blockcastd, here or on any service. compose_manager runs
+  # `up -d <svc>` from INSIDE blockcastd; with that edge, any change to
+  # blockcastd's own block makes compose recreate blockcastd as a diverged
+  # dependency, which stops the container compose is running in and leaves
+  # blockcastd Exited(137) (BLO-51855; beacon-docker-compose's blockcastd-self-recreate.yml).
 
 # -- Services ----------------------------------------------------------------
 
@@ -90,6 +134,21 @@ services:
     networks:
       - default
       - relay
+    # Cast uses host networking for multicast and therefore is not present in
+    # Docker's bridge DNS. Keep the canonical service-registry name (`cast`)
+    # resolvable from blockcastd without adding a proxy or scrape path.
+    extra_hosts:
+      - "cast:host-gateway"
+    # amt-relay's Service303 is a unix socket on a shared volume, so no TCP
+    # port is opened on the (host-networked) relay (BLO-51855). Needs a gateway
+    # image with magma#2697 (SERVICE_REGISTRY_ADDR_<SVC>).
+    # cast's likewise (BLO-53084); needs a cast image with pim-multicast-gateway#4536.
+    environment:
+      SERVICE_REGISTRY_ADDR_AMT_RELAY: unix:///run/amt-s303/s303.sock
+      SERVICE_REGISTRY_ADDR_CAST: unix:///run/cast-s303/s303.sock
+    volumes:
+      - amt-s303:/run/amt-s303
+      - cast-s303:/run/cast-s303
 
   # When relay cache is running, it aliases as "control-proxy" on the relay network.
   # When relay is NOT enabled (standalone control-proxy mode), the base control-proxy
@@ -112,8 +171,65 @@ services:
     container_name: relay-cache-init
     hostname: cache-init
     logging: *default-logging
-    depends_on:
-      - blockcastd
+    # BLO-29773: cache-init was the only service in this stack with no restart
+    # policy — it merges neither *relay-cache nor *managed (both
+    # restart: unless-stopped), so Compose defaulted it to `no`. That mattered
+    # because both startup failures in trafficcontrol's cmd/cache-init/main.go
+    # (derivePrefix, ResolveConfig) return exitFailed BEFORE the
+    # CACHE_INIT_KEEP_ALIVE branch, so a failed start exits 2 in milliseconds
+    # and stayed down. The only thing that recovered it was relay's depends_on
+    # edge below being re-applied by blockcastd's hourly reconcile — an
+    # undeclared ~1h retry that disappears the moment that `up -d` grows
+    # --no-deps. During that window relay's service_healthy gate never opens,
+    # so the gateway's :80/:443 front stays down too.
+    #
+    # N is bounded by the hourly reconcile, because that is what RE-ARMS it:
+    # each pass re-starts (or recreates) an exited cache-init, and the start
+    # path resets Docker's restart counter (moby ContainerStart ->
+    # ResetRestartManager(true)), so under `ats`/`relay` N is a per-hour budget
+    # and not a lifetime one. Under `luks` nothing re-arms it and 13 is a
+    # lifetime budget — see the profiles note below. Docker backs
+    # off 100ms doubling to a 60s cap (moby
+    # daemon/internal/restartmanager/restartmanager.go: defaultTimeout 100ms,
+    # backoffMultiplier 2, maxRestartTimeout 1m; its >=10s-uptime backoff reset
+    # never fires here because the failure path exits in ms). Cumulative delay
+    # before restart N: 10 -> 102s, 12 -> 222s, 13 -> 282s, 14 -> 342s. At
+    # N=13 the budget is spent and the container has settled `exited` ~282s in,
+    # well inside COMPOSE_CHECK_INTERVAL (1h). That makes 13 a sanity bound
+    # inside the reconcile interval, not a tight optimum — any N whose window
+    # stays well under 3600s is defensible.
+    #
+    # Do NOT re-derive N from the healthcheck below: retries(60) x interval(5s)
+    # looks like a 300s ceiling and is not one on this path. The failure exits
+    # in ms, inside start_period(5s), so no probe ever runs; and Docker resets
+    # health to `starting` on every container start, so the 60-retry budget is
+    # per-run and never spans a restart cycle. It is never consumed here.
+    #
+    # Bounded on purpose, not bare `on-failure`: past the identity check
+    # fetchKey reaches RKS, and an RKS 403 is a live failure mode (BLO-14944,
+    # BLO-10667). The bound is what caps the blast radius, and the multiplier
+    # is the number to check before raising N: a persistent 403 now costs up to
+    # 13 fetchKey attempts per gateway per hour instead of 1, fleet-wide.
+    # Safe on the success path — CACHE_INIT_KEEP_ALIVE=true is baked into the
+    # image, so success never exits and the policy only ever fires on failure;
+    # cache-init is already idempotent across restarts (luks.CloseOrphans then
+    # luks.Prepare on every start).
+    #
+    # One behavioral change this buys, stated so it is not a surprise: while
+    # the budget is unspent the container sits `restarting` rather than
+    # `exited`, so compose's service_healthy wait for relay no longer aborts
+    # fast on "container relay-cache-init exited (2)" (pkg/compose:
+    # isServiceHealthy errors only on StateExited; `restarting` reports health
+    # `starting`, which just keeps polling). That wait can therefore block for
+    # the ~282s window. Checked and safe: blockcastd's setupComposeCommand
+    # builds the command with exec.Command and no context — there is no
+    # CommandContext, WithTimeout or WithDeadline anywhere in magma's
+    # orc8r/gateway/go/services/magmad/compose_manager — so nothing kills the
+    # reconcile mid-flight. applyServicesAndHandleUpdates starts services
+    # serially, so the worst case delays the remainder of that one pass by
+    # ~282s against a 1h interval. Re-check this if that call ever grows a
+    # deadline shorter than ~285s.
+    restart: on-failure:13
     networks:
       - relay
     # Minimal capabilities instead of full privileged (set CACHE_INIT_PRIVILEGED=true to override)
@@ -157,6 +273,25 @@ services:
       retries: 60
       start_period: 5s
     stop_grace_period: 10s
+    # The `relay -> cache-init` depends_on edge further down is ATS-SCOPED BY
+    # DESIGN, and the coupling is undeclared on both sides — which is why it is
+    # written down here (BLO-29773). Only the ATS `relay` service declares it;
+    # relay-varnish and relay-caddy share the *relay-cache anchor, which carries
+    # no such edge, because neither consumes the LUKS block device — ATS uses
+    # /dev/mapper/cache0 directly as raw storage, varnish uses malloc and caddy
+    # uses postgres.
+    # Do NOT add the edge to varnish/caddy — it would change their startup
+    # ordering, and gate them on a device they never open, for no benefit.
+    #
+    # Profiles keep the two sides consistent under `ats` and `relay` ONLY:
+    # those two create cache-init and ATS together, so the edge is always
+    # satisfiable. `luks` is deliberately NOT in that set — it is declared on
+    # cache-init alone (nothing else in this file carries it, and blockcastd's
+    # computeProfiles never emits it), so it is a manual operator entry point
+    # that brings cache-init up standalone with no ATS. On that profile there
+    # is no service_healthy gate at all, so the restart budget above is the
+    # only declared recovery, and the hourly-reconcile path described there
+    # does not apply.
     profiles:
       - ats
       - relay
@@ -207,6 +342,9 @@ services:
       retries: 3
       start_period: 60s
     depends_on:
+      # ATS-scoped by design, and undeclared on both sides — read the BLO-29773
+      # note on cache-init above before adding this edge to relay-varnish or
+      # relay-caddy. Neither opens the LUKS device; neither should gate on it.
       cache-init:
         condition: service_healthy
     profiles:
@@ -230,7 +368,7 @@ services:
     profiles:
       - varnish
 
-  # Caddy backend (--profile caddy or --profile multicast)
+  # Caddy backend (--profile caddy)
   relay-caddy:
     !!merge <<: *relay-cache
     image: ${DOCKER_REGISTRY:-blockcast/}relay-caddy:${IMAGE_VERSION:-stable}
@@ -243,12 +381,12 @@ services:
       - ${MAXMIND_DB_PATH:-/var/opt/magma/maxmind}:/var/opt/magma/maxmind:ro
     environment:
       !!merge <<: *relay-env
+      CADDY_ADMIN: ""
       # Caddy has its own Service303 identity. ATS/t3c-daemon keeps :50053;
       # keeping these separate prevents metricsd from attributing Caddy state
       # to the ATS supervisor when the Compose backend is switched to caddy.
       RELAY_SERVICE303_ADDR: ${RELAY_SERVICE303_ADDR:-:50058}
       RELAY_SERVICE303_NAME: ${RELAY_SERVICE303_NAME:-relay-caddy}
-      CADDY_ADMIN: ""
       DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@host.docker.internal:5432/${POSTGRES_DB:-multicast}"
     networks:
       relay:
@@ -259,7 +397,6 @@ services:
       - postgres
     profiles:
       - caddy
-      - multicast
 
   # ==========================================================================
   # MAXMIND ASN DATABASE SYNC
@@ -316,9 +453,10 @@ services:
   # ==========================================================================
 
   # Cast - publisher orchestrator and native Magma Service303 endpoint.
-  # Host networking is required for the multicast egress path. blockcastd
-  # reaches GetMetrics at cast:50054 via the `cast: host-gateway` extra_hosts
-  # alias on the blockcastd service in docker-compose.yml.
+  # Host networking is required for the multicast egress path, so Service303
+  # is a unix socket on the cast-s303 volume, never a TCP bind on every host
+  # interface (BLO-53084). A bad address or missing volume only disables
+  # Service303; cast keeps publishing.
   cast:
     !!merge <<: *managed
     image: ${DOCKER_REGISTRY:-blockcast/}cast:${IMAGE_VERSION:-stable}
@@ -328,8 +466,9 @@ services:
     command: ["publish"]
     volumes:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
+      - cast-s303:/run/cast-s303
     environment:
-      CAST_TO_URL: ${TO_URL:-https://to.infra.blockcast.net}
+      CAST_TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
       CAST_TO_CERT: ${CAST_TO_CERT:-/var/opt/magma/certs/gateway.crt}
       CAST_TO_KEY: ${CAST_TO_KEY:-/var/opt/magma/certs/gateway.key}
       # Verify the public TO certificate by default, matching the K8s Cast
@@ -339,11 +478,8 @@ services:
       CAST_TLS_CERT: ${CAST_TLS_CERT:-/var/opt/magma/certs/gateway.crt}
       CAST_TLS_KEY: ${CAST_TLS_KEY:-/var/opt/magma/certs/gateway.key}
       CAST_HOST_NETWORK: "true"
-      # 0.0.0.0 is required: blockcastd reaches cast via the host-gateway
-      # bridge IP, so a loopback bind would break polling. On host networking
-      # this exposes the unauthenticated Service303 gRPC surface on every host
-      # interface — the host firewall must keep 50054 off public interfaces.
-      CAST_SERVICE303_LISTEN_ADDR: "0.0.0.0:50054"
+      # Not overridable: blockcastd dials this socket.
+      CAST_SERVICE303_LISTEN_ADDR: unix:/run/cast-s303/s303.sock
       CAST_RESTART_ON_FAILURE: ${CAST_RESTART_ON_FAILURE:-true}
       CAST_RESTART_DELAY: ${CAST_RESTART_DELAY:-5}
       CAST_MAX_RESTARTS: ${CAST_MAX_RESTARTS:-0}
@@ -372,7 +508,7 @@ services:
       - tr-db:/opt/traffic_router/db
       - ${MAXMIND_DB_PATH:-/var/opt/magma/maxmind}:/var/opt/magma/maxmind:ro
     environment:
-      tr_traffic_ops_url: ${TO_URL:-https://to.infra.blockcast.net}
+      tr_traffic_ops_url: ${TO_URL:-https://to-origin.infra.blockcast.net}
       tr_cdn_name: ${CDN_NAME:-public}
       tr_traffic_ops_insecure: "false"
       tr_traffic_ops_client_cert_file: "/var/opt/magma/certs/gateway.crt"
@@ -387,7 +523,6 @@ services:
       !!merge <<: *labels
       service.type: "traffic-router"
     depends_on:
-      - blockcastd
       - traffic-monitor
 
   # Traffic Monitor - Cache health monitoring (internal only)
@@ -406,7 +541,7 @@ services:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
       - ${HOME}/.blockcast/certs:/etc/pki/tls:ro
     environment:
-      TO_URL: ${TO_URL:-https://to.infra.blockcast.net}
+      TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
       TO_CDN_NAME: ${CDN_NAME:-public}
       TO_INSECURE: "false"
       TO_CLIENT_CERT_FILE: "/var/opt/magma/certs/gateway.crt"
@@ -455,7 +590,15 @@ services:
       - NET_RAW
     volumes:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
+      - amt-s303:/app/data
     environment:
+      # amt-astats' billing WAL. Its default (/var/lib/amt-astats/wal) is not in
+      # the image and the container runs as uid 999, so it exits 1 on
+      # "mkdir /var/lib/amt-astats: permission denied". /app is 999-owned.
+      # ponytail: container layer, so the WAL survives restarts but not a
+      # recreate (image update); add a 999-owned volume if unsent billing on
+      # upgrade matters.
+      AMT_ASTATS_WAL_DIR: /app/wal
       AMT_RELAY_ADDR: "0.0.0.0"
       AMT_RELAY_PORT: "2268"
       AMT_ANYCAST_PREFIX: ${AMT_ANYCAST_PREFIX:-192.52.193.0/24}
@@ -470,7 +613,12 @@ services:
       GNMI_TLS_KEY: /var/opt/magma/certs/gateway.key
       GNMI_TLS_SKIP_VERIFY: ${GNMI_TLS_SKIP_VERIFY:-true}
       JUNIPER_RELAY_IP: ${JUNIPER_RELAY_IP:-}
-      IPFIX_PORT: ${IPFIX_PORT:-4739}
+      # Service303 for blockcastd's metricsd (amt_relay_* to orc8r, BLO-51838).
+      # Host-networked, so never a TCP bind: a unix socket on the amt-s303
+      # volume, reachable only by blockcastd (both uid 999).
+      # Needs amtr built from linux-amt >= dba55def (BLO-51855).
+      SERVICE303_ENABLED: ${AMT_SERVICE303_ENABLED:-true}
+      SERVICE303_ADDR: unix:/app/data/s303.sock # not overridable: blockcastd dials it
     labels:
       !!merge <<: *labels
       service.type: "amt-relay"
@@ -506,6 +654,9 @@ services:
       RELAY_TO_KEY: ${RELAY_TO_KEY:-/var/opt/magma/certs/controller.key}
       RELAY_TO_INSECURE: ${RELAY_TO_INSECURE:-false}
       RELAY_HOSTNAME: ${RELAY_HOSTNAME:-}
+      # Service303 for blockcastd's metricsd (moq_relay_* to orc8r). Absent
+      # this env the relay starts no listener. Bridge network only.
+      RELAY_SERVICE303_LISTEN_ADDR: "0.0.0.0:50055"
       # BLO-16044: moq-lite candidate-discovery silence budget (ms). The relay is
       # config-or-throw and exits on init when moqlite is enabled (default protocols
       # include moq-lite) and this is unset. Operator default 5000ms.
@@ -548,6 +699,20 @@ networks:
 volumes:
   blockcastd-data:
   cache-shared:
+  # amt-relay's Service303 socket (BLO-51855). tmpfs owned by uid 999 (both
+  # amt-relay and blockcastd), so ownership does not depend on which container
+  # mounts it first, and no stale socket survives a reboot.
+  amt-s303:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=999,gid=999,mode=0750,size=1m
+  # cast's Service303 socket (BLO-53084), same shape as amt-s303.
+  cast-s303:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=999,gid=999,mode=0750,size=1m
   relay-vcl:
   postgres-data:
   tr-db:
