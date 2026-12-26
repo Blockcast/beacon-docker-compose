@@ -136,6 +136,13 @@ services:
       - default
       - relay
 
+  # pob reports through control-proxy:8443. With a relay backend that name exists
+  # only as the relay container's alias on this network (BLO-66007).
+  pob:
+    networks:
+      - default
+      - relay
+
   # ==========================================================================
   # CACHE INIT (LUKS encrypted storage)
   # ==========================================================================
