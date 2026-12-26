@@ -360,7 +360,9 @@ services:
       # and Varnish serve 50053 from t3c-daemon. Inert until
       # Blockcast/trafficcontrol#2850 ships in relay-caddy:stable.
       RELAY_SERVICE303_ADDR: ":50053"
-      DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@host.docker.internal:5432/${POSTGRES_DB:-multicast}"
+      DB_FILE: "postgresql://postgres:5432/${POSTGRES_DB:-multicast}"
+      PGUSER: ${POSTGRES_USER:-caddy}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-blockcast}
     depends_on:
       - postgres
     profiles:
@@ -643,7 +645,9 @@ services:
     volumes:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
     environment:
-      DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@127.0.0.1:5432/${POSTGRES_DB:-multicast}"
+      DB_FILE: "postgresql://127.0.0.1:5432/${POSTGRES_DB:-multicast}"
+      PGUSER: ${POSTGRES_USER:-caddy}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-blockcast}
       TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
     labels:
       <<: *labels

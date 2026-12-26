@@ -45,13 +45,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: relay-caddy's DB_FILE reaches postgres
+      - name: DB_FILE reaches postgres from relay-caddy and multicast
         run: |
           set -euo pipefail
-          # Same env, networks and extra_hosts as relay-caddy, with psql as the client.
-          printf 'services:\n  relay-caddy:\n    image: postgres:16-alpine\n' > "$RUNNER_TEMP/psql.yml"
-          dc() { docker compose -f docker-compose.yml -f docker-compose.relay.yml -f "$RUNNER_TEMP/psql.yml" --profile managed --profile caddy "$@"; }
+          # Same env and networking as each service, with psql as the client.
+          printf 'services:\n  relay-caddy: &psql\n    image: postgres:16-alpine\n  multicast: *psql\n' > "$RUNNER_TEMP/psql.yml"
+          dc() { docker compose -f docker-compose.yml -f docker-compose.relay.yml -f "$RUNNER_TEMP/psql.yml" --profile managed --profile caddy --profile multicast "$@"; }
           dc up -d postgres
           # Over TCP: the socket answers while first-boot init is still running.
           timeout 60 bash -c 'until "$@"; do sleep 1; done' _ docker exec relay-postgres pg_isready -h 127.0.0.1
-          dc run --rm --no-deps --entrypoint sh relay-caddy -c 'psql "$DB_FILE" -c "select 1"'
+          for svc in relay-caddy multicast; do
+            dc run --rm --no-deps --entrypoint sh "$svc" -c 'psql "$DB_FILE" -c "select 1"'
+          done
