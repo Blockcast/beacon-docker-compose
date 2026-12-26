@@ -20,7 +20,7 @@
 #   cd ~/.blockcast/compose &&
 #   p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd) && [ -n "$p" ] &&
 #   { [ ! -d .compose-current ] ||
-#     { sudo tar -cf "compose-backup-$(date +%s).tar" docker-compose.yml docker-compose.relay.yml &&
+#     { sudo tar -cf "compose-backup-$(date +%s).tar" docker-compose*.yml &&
 #       sudo install -m 0644 .compose-current/docker-compose.yml .compose-current/docker-compose.relay.yml .; }; } &&
 #   docker compose -p "$p" \
 #     -f docker-compose.yml -f docker-compose.relay.yml \
