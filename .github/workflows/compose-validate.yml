@@ -35,3 +35,23 @@ jobs:
 
       - name: Validate every gateway-reachable profile set
         run: ./scripts/validate-compose.sh
+
+  relay-caddy-db:
+    # A real Docker host: relay-caddy's DB_FILE has to connect, not just parse (BLO-67275).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: relay-caddy's DB_FILE reaches postgres
+        run: |
+          set -euo pipefail
+          # Same env, networks and extra_hosts as relay-caddy, with psql as the client.
+          printf 'services:\n  relay-caddy:\n    image: postgres:16-alpine\n' > "$RUNNER_TEMP/psql.yml"
+          dc() { docker compose -f docker-compose.yml -f docker-compose.relay.yml -f "$RUNNER_TEMP/psql.yml" --profile managed --profile caddy "$@"; }
+          dc up -d postgres
+          # Over TCP: the socket answers while first-boot init is still running.
+          timeout 60 bash -c 'until "$@"; do sleep 1; done' _ docker exec relay-postgres pg_isready -h 127.0.0.1
+          dc run --rm --no-deps --entrypoint sh relay-caddy -c 'psql "$DB_FILE" -c "select 1"'
