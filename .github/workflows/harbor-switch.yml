@@ -259,7 +259,7 @@ jobs:
           docker rm -f $(one_shot) >/dev/null
           by_hand -e HARBOR_CREDENTIAL_URL=http://172.17.0.1:8099 2>&1 | tee /tmp/reg/log2
           if grep -q s3cret /tmp/reg/log2; then echo 'secret in log'; exit 1; fi
-          grep -q s3cret "$dir/harbor-pull.json"
+          sudo grep -q s3cret "$dir/harbor-pull.json"
           [ "$(image)" = "$img true" ]
 
 
