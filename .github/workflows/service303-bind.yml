@@ -46,10 +46,18 @@ jobs:
       AMTR_TAG: ${{ inputs.amtr_tag || 'sha-dba55defbc686d89c1b5861521dbb6b345a317f5' }}
       CAST_TAG: ${{ inputs.cast_tag || 'stable' }}
       FILES: -f docker-compose.yml -f docker-compose.relay.yml
+      HAS_DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      # blockcast/cast is private on Docker Hub. Fork PRs get no secrets and fail at its pull.
+      - uses: docker/login-action@v3
+        if: env.HAS_DOCKERHUB_LOGIN == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: blockcastd mounts the socket volume and routes amt-relay to it
         run: |
