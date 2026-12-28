@@ -57,6 +57,7 @@ jobs:
       # stays live while amt-relay runs privileged on the host network.
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: env.HAS_DOCKERHUB_LOGIN == 'true'
+        continue-on-error: true # a bad login must not skip the checks that need none; the cast pull still fails
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
