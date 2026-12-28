@@ -185,7 +185,7 @@ services:
             sed '/# harbor-switch$$/d' "$$override" > "$$override.new"
           }
         }
-        # unless-stopped while a switch is pending, so that a reboot brings us back.
+        # "always" while a switch is pending: unless-stopped did not come back after a daemon restart.
         policy() { docker update --restart "$$1" "$$(hostname)" >/dev/null; }
 
         rollback() {
@@ -247,7 +247,7 @@ services:
         dc "$$override.new" config -q
 
         : > "$$pending"
-        policy unless-stopped
+        policy always
         trap 'set +e; echo "$$id" >> "$$failed"; rollback' EXIT
         trap 'failed=/dev/null; exit 1' TERM INT # a reboot or recreate is not a bad build
         mv "$$override.new" "$$override"

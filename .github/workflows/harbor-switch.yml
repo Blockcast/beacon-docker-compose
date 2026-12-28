@@ -159,7 +159,7 @@ jobs:
           fresh
           GATEWAY_ID=gw-test c up -d beacond
           wait_for 30 settling
-          [ "$(policy)" = unless-stopped ]
+          [ "$(policy)" = always ]
           sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(c ps -aq harbor-switch)")"
           wait_for 80 done_ok "$(c ps -aq harbor-switch)"
           rolled_back
