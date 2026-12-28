@@ -147,7 +147,7 @@ jobs:
           fresh
           GATEWAY_ID=gw-test c up -d beacond
           wait_for 30 settling
-          c up -d --no-deps control-proxy beacond # what the new blockcastd's reconcile does
+          GATEWAY_ID=gw-test c up -d control-proxy beacond # what the new blockcastd's reconcile does
           wait_for 60 done_ok "$(c ps -aq harbor-switch)"
           rolled_back
           [ "$(image beacond)" = "$old true" ]
@@ -194,7 +194,7 @@ jobs:
           by_hand() {
             GATEWAY_ID=gw-test docker compose -p harbor-test -f /tmp/reg/tmp/docker-compose.yml --profile managed \
               run --no-deps -e HARBOR_SWITCH_ALLOW=gw-test -e GATEWAY_ID=gw-test \
-              -e HARBOR_REGISTRY=$reg -e SWITCH_DELAY=0 -e SWITCH_SETTLE=15 harbor-switch
+              -e HARBOR_REGISTRY=$reg -e SWITCH_DELAY=0 -e SWITCH_SETTLE=15 "$@" harbor-switch
           }
           one_shot() { docker ps -aq --filter label=com.docker.compose.project=harbor-test; }
           no_override() {
@@ -216,6 +216,52 @@ jobs:
           by_hand
           [ "$(image)" = "$img true" ]
           in_compose_dir
+
+          echo "== delisted mid-switch, and an operator edit that breaks the stripped file"
+          no_override
+          docker rm -f blockcastd >/dev/null
+          : > "$dir/.harbor-switch.pending"
+          echo 'services: {}' > "$dir/.harbor-switch.saved"
+          printf '%s\n' 'services: {}' '--- # harbor-switch' 'services: # harbor-switch' \
+            "  blockcastd: {image: $img} # harbor-switch" '  extra:' '    image: alpine:3' \
+            > "$dir/docker-compose.override.yml"
+          by_hand -e HARBOR_SWITCH_ALLOW=other-gw
+          rolled_back
+          [ "$(cat "$dir/docker-compose.override.yml")" = 'services: {}' ]
+          grep -qx '  extra:' "$dir/docker-compose.override.yml.rejected"
+
+          echo "== recreated mid-settle, then a second instance: both leave the good switch alone"
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          wait_for 30 settling
+          GATEWAY_ID=gw-test c up -d --no-deps --force-recreate harbor-switch
+          by_hand 2>&1 | tee /tmp/reg/log2
+          if grep -q 'a switch was interrupted' /tmp/reg/log2; then echo 'second instance did not wait'; exit 1; fi
+          wait_for 60 done_ok "$(c ps -aq harbor-switch)"
+          docker logs "$(c ps -aq harbor-switch)" 2>&1 | grep 'a switch was interrupted'
+          [ "$(image)" = "$img true" ]
+          [ ! -e "$dir/.harbor-switch.pending" ] && [ ! -s "$dir/.harbor-switch.failed" ]
+
+          echo "== rejected credential: kept unless a fetched one replaces it"
+          python3 -c '
+          import http.server as h
+          class S(h.BaseHTTPRequestHandler):
+              def do_POST(s):
+                  s.send_response(200); s.end_headers()
+                  s.wfile.write(b"{\"username\":\"robot$gw\",\"password\":\"s3cret\"}")
+          h.HTTPServer(("0.0.0.0", 8099), S).serve_forever()
+          ' >/dev/null 2>&1 &
+          bad='{"username":"robot$gw","password":"wrong"}'
+          fresh
+          printf '%s' "$bad" > "$dir/harbor-pull.json"
+          if by_hand -e HARBOR_CREDENTIAL_URL=http://172.17.0.1:1; then echo 'login should fail'; exit 1; fi
+          [ "$(cat "$dir/harbor-pull.json")" = "$bad" ]
+          docker rm -f $(one_shot) >/dev/null
+          by_hand -e HARBOR_CREDENTIAL_URL=http://172.17.0.1:8099 2>&1 | tee /tmp/reg/log2
+          if grep -q s3cret /tmp/reg/log2; then echo 'secret in log'; exit 1; fi
+          grep -q s3cret "$dir/harbor-pull.json"
+          [ "$(image)" = "$img true" ]
+
 
           echo "== image without the Harbor login: refused"
           docker rm -f blockcastd >/dev/null; docker rmi $img >/dev/null 2>&1 || true

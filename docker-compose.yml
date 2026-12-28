@@ -139,19 +139,30 @@ services:
       - |
         set -eu
         log() { echo "harbor-switch: $$*"; }
-        case " $$HARBOR_SWITCH_ALLOW " in *" $${GATEWAY_ID:-unset} "*) ;; *) exit 0 ;; esac
+        listed=
+        case " $$HARBOR_SWITCH_ALLOW " in *" $${GATEWAY_ID:-unset} "*) listed=1 ;; esac
+        dir=$$HOME/.blockcast/compose
+        pending=$$dir/.harbor-switch.pending # a switch is not verified yet
+        # A delisted gateway still has to undo an unfinished switch.
+        [ -n "$$listed" ] || [ -f "$$pending" ] || exit 0
+
+        # TERM is a reboot, stop or recreate, not a bad build: leave the marker for the next start.
+        trap 'trap - EXIT; exit 1' TERM INT
+        nap() { sleep "$$1" & wait $$!; } # a foreground sleep would hold the trap back
+        # One instance at a time: the marker also means "in progress".
+        exec 9>"$$dir/.harbor-switch.lock"
+        flock 9
 
         new=$$HARBOR_REGISTRY/beacon-gateway/cdn_gateway_go:stable
-        dir=$$HOME/.blockcast/compose
         override=$$dir/docker-compose.override.yml
-        pending=$$dir/.harbor-switch.pending # a switch is not verified yet
+        saved=$$dir/.harbor-switch.saved # the override as it was before the switch
         failed=$$dir/.harbor-switch.failed # one line per failed try; two stop that build
         cred=$$dir/harbor-pull.json
 
         running=$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null || true)
         [ -f "$$pending" ] || case $$running in "$$HARBOR_REGISTRY"/*) exit 0 ;; esac
 
-        sleep "$${SWITCH_DELAY:-120}" # let the reconcile that started us finish
+        nap "$${SWITCH_DELAY:-120}" # let the reconcile that started us finish
 
         # Carry over what the running blockcastd was created with.
         project=$$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd 2>/dev/null || true)
@@ -181,52 +192,73 @@ services:
         # Writes override.new: the override without our tagged lines, same owner and mode.
         strip() {
           rm -f "$$override.new"
-          [ ! -f "$$override" ] || {
-            cp -p "$$override" "$$override.new"
-            sed '/# harbor-switch$$/d' "$$override" > "$$override.new"
-          }
+          if [ -f "$$override" ]; then
+            cp -p "$$override" "$$override.new" && sed '/# harbor-switch$$/d' "$$override" >"$$override.new" || return 1
+          fi
+          # Never empty: compose_manager needs blockcastd's files to include this directory's.
+          [ -s "$$override.new" ] || echo 'services: {}' >"$$override.new"
         }
         # "always" while a switch is pending: unless-stopped did not come back after a daemon restart.
         policy() { docker update --restart "$$1" "$$(hostname)" >/dev/null; }
+        verified() {
+          [ "$$(docker inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' blockcastd)" = "$$new true 0" ]
+        }
+        finish() {
+          policy on-failure:3
+          rm -f "$$pending"
+          log "switched to $$new"
+        }
 
+        # Every step is chained: a failed write (full disk) must not replace the override.
         rollback() {
           log "restoring the previous images"
           svcs=blockcastd
           for s in control-proxy beacond; do
             [ "$$(docker inspect -f '{{.Config.Image}}' $$s 2>/dev/null)" != "$$new" ] || svcs="$$svcs $$s"
           done
-          strip
-          # Keep an override: compose_manager needs blockcastd's files to include this directory's.
-          [ -s "$$override.new" ] || echo 'services: {}' > "$$override.new"
-          mv "$$override.new" "$$override"
-          dc "$$override" up -d --no-deps $$svcs && policy on-failure:3 && rm -f "$$pending"
+          # If an edit made since the switch leaves the stripped file invalid, keep it aside.
+          strip &&
+            { dc "$$override.new" config -q ||
+              { dc "$$saved" config -q && cp -p "$$override" "$$override.rejected" && cp -p "$$saved" "$$override.new"; }; } &&
+            mv "$$override.new" "$$override" &&
+            dc "$$override" up -d --no-deps $$svcs && policy on-failure:3 && rm -f "$$pending"
         }
 
         if [ -f "$$pending" ]; then
           log "a switch was interrupted"
+          policy always || true
+          if [ -n "$$listed" ] && [ "$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null)" = "$$new" ]; then
+            nap "$${SWITCH_SETTLE:-90}"
+            if verified; then finish; exit 0; fi
+            docker inspect -f '{{.Image}}' blockcastd >>"$$failed" || true
+          fi
           rollback
-          sleep "$${SWITCH_DELAY:-120}"
+          [ -z "$$listed" ] || nap "$${SWITCH_DELAY:-120}"
         fi
+        [ -n "$$listed" ] || exit 0
 
-        if [ ! -s "$$cred" ]; then
-          [ -n "$$HARBOR_CREDENTIAL_URL" ] || { log "no credential and no HARBOR_CREDENTIAL_URL"; exit 0; }
+        fetch() {
           (
             umask 077
             docker run --rm --log-driver none -u 0 -v "$$HOME/.blockcast/certs:/certs:ro" \
               curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40 \
               -sSf --max-time 60 -X POST --cert /certs/gateway.crt --key /certs/gateway.key \
-              "$$HARBOR_CREDENTIAL_URL" > "$$cred.tmp"
-          )
-          chown 999:999 "$$cred.tmp" # magmad runs as uid 999
-          mv "$$cred.tmp" "$$cred"
-        fi
+              "$$HARBOR_CREDENTIAL_URL" >"$$cred.tmp"
+          ) &&
+            chown 999:999 "$$cred.tmp" && # magmad runs as uid 999
+            mv "$$cred.tmp" "$$cred"
+        }
         field() { sed -n "s/.*\"$$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$$cred"; }
+        login() { field password | docker login "$$HARBOR_REGISTRY" -u "$$(field username)" --password-stdin >/dev/null; }
 
-        export DOCKER_CONFIG=/tmp/docker
-        if ! field password | docker login "$$HARBOR_REGISTRY" -u "$$(field username)" --password-stdin >/dev/null; then
-          [ -z "$$HARBOR_CREDENTIAL_URL" ] || rm -f "$$cred" # fetch a fresh one next run
-          exit 1
+        if [ ! -s "$$cred" ]; then
+          [ -n "$$HARBOR_CREDENTIAL_URL" ] || { log "no credential and no HARBOR_CREDENTIAL_URL"; exit 0; }
+          fetch
         fi
+        export DOCKER_CONFIG=/tmp/docker
+        # The file is only replaced by a fetched one, never deleted: it may be hand-placed.
+        login || { [ -n "$$HARBOR_CREDENTIAL_URL" ] && fetch && login; } || exit 1
+
         docker pull -q "$$new" >/dev/null
         # An image without magma#2990 could never self-update from Harbor.
         docker run --rm --network none --entrypoint grep "$$new" -q harbor-pull.json /usr/bin/blockcastd ||
@@ -237,29 +269,24 @@ services:
 
         # A second YAML document leaves the other override lines untouched.
         strip
-        if [ -s "$$override.new" ]; then
-          [ -z "$$(tail -c1 "$$override.new")" ] || echo >> "$$override.new"
-          echo '--- # harbor-switch' >> "$$override.new"
-        fi
+        cp -p "$$override.new" "$$saved"
+        [ -z "$$(tail -c1 "$$override.new")" ] || echo >>"$$override.new"
         {
+          echo '--- # harbor-switch'
           echo 'services: # harbor-switch'
           for svc in blockcastd control-proxy beacond; do echo "  $$svc: {image: $$new} # harbor-switch"; done
-        } >> "$$override.new"
+        } >>"$$override.new"
         dc "$$override.new" config -q
 
-        : > "$$pending"
+        : >"$$pending"
         policy always
-        trap 'set +e; echo "$$id" >> "$$failed"; rollback' EXIT
-        trap 'failed=/dev/null; exit 1' TERM INT # a reboot or recreate is not a bad build
+        trap 'set +e; echo "$$id" >>"$$failed"; rollback' EXIT
         mv "$$override.new" "$$override"
         dc "$$override" up -d --no-deps blockcastd
-        sleep "$${SWITCH_SETTLE:-90}" &
-        wait $$!
-        [ "$$(docker inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' blockcastd)" = "$$new true 0" ]
+        nap "$${SWITCH_SETTLE:-90}"
+        verified
         trap - EXIT
-        policy on-failure:3
-        rm -f "$$pending"
-        log "switched to $$new"
+        finish
 
   # Dynamic relay services (cache, Cast, TR, TM, AMT, MoQ, multicast) are defined
   # in docker-compose.relay.yml with profile-based backend selection.
