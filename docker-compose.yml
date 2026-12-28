@@ -121,6 +121,7 @@ services:
     restart: on-failure:3
     stop_grace_period: 3m
     network_mode: none
+    tmpfs: [/tmp] # the docker login stays out of the container layer
     logging: *default-logging
     environment:
       HARBOR_SWITCH_ALLOW: "" # space-separated gateway IDs
@@ -140,42 +141,16 @@ services:
         case " $$HARBOR_SWITCH_ALLOW " in *" $${GATEWAY_ID:-unset} "*) ;; *) exit 0 ;; esac
 
         new=$$HARBOR_REGISTRY/blockcast/cdn_gateway_go:stable
-        running=$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null || true)
-        case $$running in "$$HARBOR_REGISTRY"/*) exit 0 ;; esac
-
         dir=$$HOME/.blockcast/compose
         override=$$dir/docker-compose.override.yml
-        backup=$$override.pre-harbor
-        failed=$$dir/.harbor-switch.failed
+        pending=$$dir/.harbor-switch.pending # a switch is not verified yet
+        failed=$$dir/.harbor-switch.failed # one line per failed try; two stop that build
         cred=$$dir/harbor-pull.json
 
+        running=$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null || true)
+        [ -f "$$pending" ] || case $$running in "$$HARBOR_REGISTRY"/*) exit 0 ;; esac
+
         sleep "$${SWITCH_DELAY:-120}" # let the reconcile that started us finish
-
-        if [ ! -s "$$cred" ]; then
-          [ -n "$$HARBOR_CREDENTIAL_URL" ] || { log "no credential and no HARBOR_CREDENTIAL_URL"; exit 0; }
-          (
-            umask 077
-            docker run --rm --log-driver none -u 0 -v "$$HOME/.blockcast/certs:/certs:ro" \
-              curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40 \
-              -sSf --max-time 60 -X POST --cert /certs/gateway.crt --key /certs/gateway.key \
-              "$$HARBOR_CREDENTIAL_URL" > "$$cred.tmp"
-          )
-          chown 999:999 "$$cred.tmp" # magmad runs as uid 999
-          mv "$$cred.tmp" "$$cred"
-        fi
-        field() { sed -n "s/.*\"$$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$$cred"; }
-
-        export DOCKER_CONFIG=/tmp/docker
-        if ! field password | docker login "$$HARBOR_REGISTRY" -u "$$(field username)" --password-stdin >/dev/null; then
-          [ -z "$$HARBOR_CREDENTIAL_URL" ] || rm -f "$$cred" # fetch a fresh one next run
-          exit 1
-        fi
-        docker pull -q "$$new" >/dev/null
-        # An image without magma#2990 could never self-update from Harbor.
-        docker run --rm --network none --entrypoint grep "$$new" -q harbor-pull.json /usr/bin/blockcastd ||
-          { log "$$new has no Harbor login (magma#2990), not switching"; exit 1; }
-        id=$$(docker image inspect -f '{{.Id}}' "$$new")
-        [ "$$(cat "$$failed" 2>/dev/null)" != "$$id" ] || { log "this build already failed here"; exit 0; }
 
         # Carry over what the running blockcastd was created with.
         project=$$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd 2>/dev/null || true)
@@ -202,38 +177,87 @@ services:
             -f "$$base" $${relay:+-f "$$relay"} $${over:+-f "$$over"} --profile managed "$$@"
         }
 
-        # A second YAML document leaves the existing override bytes untouched.
-        if [ ! -e "$$backup" ]; then
-          if [ -f "$$override" ]; then cp -p "$$override" "$$backup"; else : > "$$backup"; fi
+        # Writes override.new: the override without our tagged lines, same owner and mode.
+        strip() {
+          rm -f "$$override.new"
+          [ ! -f "$$override" ] || {
+            cp -p "$$override" "$$override.new"
+            sed '/# harbor-switch$$/d' "$$override" > "$$override.new"
+          }
+        }
+        # unless-stopped while a switch is pending, so that a reboot brings us back.
+        policy() { docker update --restart "$$1" "$$(hostname)" >/dev/null; }
+
+        rollback() {
+          log "restoring the previous images"
+          svcs=blockcastd
+          for s in control-proxy beacond; do
+            [ "$$(docker inspect -f '{{.Config.Image}}' $$s 2>/dev/null)" != "$$new" ] || svcs="$$svcs $$s"
+          done
+          strip
+          # Keep an override: compose_manager needs blockcastd's files to include this directory's.
+          [ -s "$$override.new" ] || echo 'services: {}' > "$$override.new"
+          mv "$$override.new" "$$override"
+          dc "$$override" up -d --no-deps $$svcs && policy on-failure:3 && rm -f "$$pending"
+        }
+
+        if [ -f "$$pending" ]; then
+          log "a switch was interrupted"
+          rollback
+          sleep "$${SWITCH_DELAY:-120}"
         fi
-        cp "$$backup" "$$override.new"
-        [ ! -s "$$backup" ] || printf '\n---\n' >> "$$override.new"
+
+        if [ ! -s "$$cred" ]; then
+          [ -n "$$HARBOR_CREDENTIAL_URL" ] || { log "no credential and no HARBOR_CREDENTIAL_URL"; exit 0; }
+          (
+            umask 077
+            docker run --rm --log-driver none -u 0 -v "$$HOME/.blockcast/certs:/certs:ro" \
+              curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40 \
+              -sSf --max-time 60 -X POST --cert /certs/gateway.crt --key /certs/gateway.key \
+              "$$HARBOR_CREDENTIAL_URL" > "$$cred.tmp"
+          )
+          chown 999:999 "$$cred.tmp" # magmad runs as uid 999
+          mv "$$cred.tmp" "$$cred"
+        fi
+        field() { sed -n "s/.*\"$$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$$cred"; }
+
+        export DOCKER_CONFIG=/tmp/docker
+        if ! field password | docker login "$$HARBOR_REGISTRY" -u "$$(field username)" --password-stdin >/dev/null; then
+          [ -z "$$HARBOR_CREDENTIAL_URL" ] || rm -f "$$cred" # fetch a fresh one next run
+          exit 1
+        fi
+        docker pull -q "$$new" >/dev/null
+        # An image without magma#2990 could never self-update from Harbor.
+        docker run --rm --network none --entrypoint grep "$$new" -q harbor-pull.json /usr/bin/blockcastd ||
+          { log "$$new has no Harbor login (magma#2990), not switching"; exit 1; }
+        id=$$(docker image inspect -f '{{.Id}}' "$$new")
+        tries=$$(grep -cx "$$id" "$$failed" 2>/dev/null || true)
+        [ "$${tries:-0}" -lt 2 ] || { log "this build already failed here twice"; exit 0; }
+
+        # A second YAML document leaves the other override lines untouched.
+        strip
+        if [ -s "$$override.new" ]; then
+          [ -z "$$(tail -c1 "$$override.new")" ] || echo >> "$$override.new"
+          echo '--- # harbor-switch' >> "$$override.new"
+        fi
         {
-          echo "services:"
-          for svc in blockcastd control-proxy beacond; do echo "  $$svc: {image: $$new}"; done
+          echo 'services: # harbor-switch'
+          for svc in blockcastd control-proxy beacond; do echo "  $$svc: {image: $$new} # harbor-switch"; done
         } >> "$$override.new"
         dc "$$override.new" config -q
 
-        rollback() {
-          set +e
-          log "switch failed, restoring the previous override"
-          echo "$$id" > "$$failed"
-          if [ -s "$$backup" ]; then
-            mv "$$backup" "$$override"
-            dc "$$override" up -d --no-deps blockcastd
-          else
-            rm -f "$$override" "$$backup"
-            dc "" up -d --no-deps blockcastd
-          fi
-        }
-        trap rollback EXIT
-        trap 'exit 1' TERM INT
+        : > "$$pending"
+        policy unless-stopped
+        trap 'set +e; echo "$$id" >> "$$failed"; rollback' EXIT
+        trap 'failed=/dev/null; exit 1' TERM INT # a reboot or recreate is not a bad build
         mv "$$override.new" "$$override"
         dc "$$override" up -d --no-deps blockcastd
         sleep "$${SWITCH_SETTLE:-90}" &
         wait $$!
         [ "$$(docker inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' blockcastd)" = "$$new true 0" ]
         trap - EXIT
+        policy on-failure:3
+        rm -f "$$pending"
         log "switched to $$new"
 
   # Dynamic relay services (cache, Cast, TR, TM, AMT, MoQ, multicast) are defined
