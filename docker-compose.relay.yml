@@ -539,6 +539,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 60s
     labels:
       <<: *labels
       service.type: "postgres"
