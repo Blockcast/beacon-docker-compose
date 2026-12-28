@@ -106,6 +106,135 @@ services:
       blockcast.node: "true"
       managed: "true"
       service.type: "beacond"
+    # service_started, never completed: a failed switch must not stop beacond.
+    depends_on:
+      harbor-switch:
+        condition: service_started
+
+  # One-shot switch of the frozen gateways from Docker Hub to Harbor (BLO-63991).
+  # Does nothing unless GATEWAY_ID is listed in HARBOR_SWITCH_ALLOW. Delete once
+  # the fleet has switched. No blockcast.node or managed label: compose_manager
+  # would stop it as a disabled service.
+  harbor-switch:
+    image: docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439
+    profiles: [managed]
+    restart: on-failure:3
+    stop_grace_period: 3m
+    network_mode: none
+    logging: *default-logging
+    environment:
+      HARBOR_SWITCH_ALLOW: "" # space-separated gateway IDs
+      HARBOR_CREDENTIAL_URL: "" # BLO-68965; empty means use a hand-placed harbor-pull.json
+      HARBOR_REGISTRY: registry.blockcast.net
+      GATEWAY_ID: ${GATEWAY_ID:-}
+      HOME: ${HOME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same path inside and out, so compose records host paths that exist.
+      - ${HOME}/.blockcast/compose:${HOME}/.blockcast/compose
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        log() { echo "harbor-switch: $$*"; }
+        case " $$HARBOR_SWITCH_ALLOW " in *" $${GATEWAY_ID:-unset} "*) ;; *) exit 0 ;; esac
+
+        new=$$HARBOR_REGISTRY/blockcast/cdn_gateway_go:stable
+        running=$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null || true)
+        case $$running in "$$HARBOR_REGISTRY"/*) exit 0 ;; esac
+
+        dir=$$HOME/.blockcast/compose
+        override=$$dir/docker-compose.override.yml
+        backup=$$override.pre-harbor
+        failed=$$dir/.harbor-switch.failed
+        cred=$$dir/harbor-pull.json
+
+        sleep "$${SWITCH_DELAY:-120}" # let the reconcile that started us finish
+
+        if [ ! -s "$$cred" ]; then
+          [ -n "$$HARBOR_CREDENTIAL_URL" ] || { log "no credential and no HARBOR_CREDENTIAL_URL"; exit 0; }
+          (
+            umask 077
+            docker run --rm --log-driver none -u 0 -v "$$HOME/.blockcast/certs:/certs:ro" \
+              curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40 \
+              -sSf --max-time 60 -X POST --cert /certs/gateway.crt --key /certs/gateway.key \
+              "$$HARBOR_CREDENTIAL_URL" > "$$cred.tmp"
+          )
+          chown 999:999 "$$cred.tmp" # magmad runs as uid 999
+          mv "$$cred.tmp" "$$cred"
+        fi
+        field() { sed -n "s/.*\"$$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$$cred"; }
+
+        export DOCKER_CONFIG=/tmp/docker
+        if ! field password | docker login "$$HARBOR_REGISTRY" -u "$$(field username)" --password-stdin >/dev/null; then
+          [ -z "$$HARBOR_CREDENTIAL_URL" ] || rm -f "$$cred" # fetch a fresh one next run
+          exit 1
+        fi
+        docker pull -q "$$new" >/dev/null
+        # An image without magma#2990 could never self-update from Harbor.
+        docker run --rm --network none --entrypoint grep "$$new" -q harbor-pull.json /usr/bin/blockcastd ||
+          { log "$$new has no Harbor login (magma#2990), not switching"; exit 1; }
+        id=$$(docker image inspect -f '{{.Id}}' "$$new")
+        [ "$$(cat "$$failed" 2>/dev/null)" != "$$id" ] || { log "this build already failed here"; exit 0; }
+
+        # Carry over what the running blockcastd was created with.
+        project=$$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' blockcastd 2>/dev/null || true)
+        gid=$$(docker inspect -f '{{range .HostConfig.GroupAdd}}{{.}}{{end}}' blockcastd 2>/dev/null || true)
+        [ -z "$$gid" ] || export DOCKER_GID="$$gid"
+        envs=$$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' blockcastd 2>/dev/null || true)
+        while IFS= read -r kv; do
+          case $${kv%%=*} in
+            MAGMA_MODULES | GATEWAY_* | LE_ZONE | CERTIFIER_ACME_ENDPOINT | CERTBOT_*) export "$$kv" ;;
+          esac
+        done <<EOF
+        $$envs
+        EOF
+
+        # The same files compose_manager uses.
+        base=$$dir/docker-compose.yml
+        [ ! -f "$$dir/.compose-current/docker-compose.yml" ] || base=$$dir/.compose-current/docker-compose.yml
+        relay=$${base%.yml}.relay.yml
+        [ -f "$$relay" ] || relay=
+        dc() {
+          over=$$1
+          shift
+          docker compose -p "$${project:-beacon-docker-compose}" --project-directory "$$dir" \
+            -f "$$base" $${relay:+-f "$$relay"} $${over:+-f "$$over"} --profile managed "$$@"
+        }
+
+        # A second YAML document leaves the existing override bytes untouched.
+        if [ ! -e "$$backup" ]; then
+          if [ -f "$$override" ]; then cp -p "$$override" "$$backup"; else : > "$$backup"; fi
+        fi
+        cp "$$backup" "$$override.new"
+        [ ! -s "$$backup" ] || printf '\n---\n' >> "$$override.new"
+        {
+          echo "services:"
+          for svc in blockcastd control-proxy beacond; do echo "  $$svc: {image: $$new}"; done
+        } >> "$$override.new"
+        dc "$$override.new" config -q
+
+        rollback() {
+          set +e
+          log "switch failed, restoring the previous override"
+          echo "$$id" > "$$failed"
+          if [ -s "$$backup" ]; then
+            mv "$$backup" "$$override"
+            dc "$$override" up -d --no-deps blockcastd
+          else
+            rm -f "$$override" "$$backup"
+            dc "" up -d --no-deps blockcastd
+          fi
+        }
+        trap rollback EXIT
+        trap 'exit 1' TERM INT
+        mv "$$override.new" "$$override"
+        dc "$$override" up -d --no-deps blockcastd
+        sleep "$${SWITCH_SETTLE:-90}" &
+        wait $$!
+        [ "$$(docker inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' blockcastd)" = "$$new true 0" ]
+        trap - EXIT
+        log "switched to $$new"
 
   # Dynamic relay services (cache, Cast, TR, TM, AMT, MoQ, multicast) are defined
   # in docker-compose.relay.yml with profile-based backend selection.
