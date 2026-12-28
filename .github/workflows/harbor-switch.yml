@@ -101,7 +101,10 @@ jobs:
           wait_for() {
             n=$1; shift
             for _ in $(seq "$n"); do if "$@" 2>/dev/null; then return 0; fi; sleep 3; done
-            echo "timed out: $*"; docker ps -a
+            echo "timed out: $*"; docker ps -a; ls -a "$dir"
+            docker ps -aq --filter label=com.docker.compose.service=harbor-switch |
+              xargs -r docker inspect -f '{{.Id}} {{json .HostConfig.RestartPolicy}} {{json .State}} restarts={{.RestartCount}}'
+            sudo journalctl -u docker --since -6min --no-pager | grep -iE 'shut|restart|stop|kill|harbor|error' | tail -40
             docker ps -aq --filter label=com.docker.compose.service=harbor-switch | xargs -rn1 docker logs
             return 1
           }
