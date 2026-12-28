@@ -125,7 +125,8 @@ services:
     logging: *default-logging
     environment:
       HARBOR_SWITCH_ALLOW: "" # space-separated gateway IDs
-      HARBOR_CREDENTIAL_URL: "" # BLO-68965; empty means use a hand-placed harbor-pull.json
+      # BLO-68965; a develop gateway needs controller-dev. A hand-placed harbor-pull.json wins.
+      HARBOR_CREDENTIAL_URL: https://controller.orc8r.blockcast.net/magma/v1/gateway/harbor_credential
       HARBOR_REGISTRY: registry.blockcast.net
       GATEWAY_ID: ${GATEWAY_ID:-}
       HOME: ${HOME}
@@ -140,7 +141,7 @@ services:
         log() { echo "harbor-switch: $$*"; }
         case " $$HARBOR_SWITCH_ALLOW " in *" $${GATEWAY_ID:-unset} "*) ;; *) exit 0 ;; esac
 
-        new=$$HARBOR_REGISTRY/blockcast/cdn_gateway_go:stable
+        new=$$HARBOR_REGISTRY/beacon-gateway/cdn_gateway_go:stable
         dir=$$HOME/.blockcast/compose
         override=$$dir/docker-compose.override.yml
         pending=$$dir/.harbor-switch.pending # a switch is not verified yet

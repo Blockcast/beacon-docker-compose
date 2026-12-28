@@ -29,7 +29,7 @@ jobs:
           cat > /tmp/test.sh <<'SH'
           set -euo pipefail
           reg=localhost:5000
-          img=$reg/blockcast/cdn_gateway_go:stable
+          img=$reg/beacon-gateway/cdn_gateway_go:stable
           export HOME="$RUNNER_TEMP/gw"
           dir="$HOME/.blockcast/compose"
           export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
