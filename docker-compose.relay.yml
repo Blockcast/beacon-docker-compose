@@ -387,7 +387,9 @@ services:
       # to the ATS supervisor when the Compose backend is switched to caddy.
       RELAY_SERVICE303_ADDR: ${RELAY_SERVICE303_ADDR:-:50058}
       RELAY_SERVICE303_NAME: ${RELAY_SERVICE303_NAME:-relay-caddy}
-      DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@host.docker.internal:5432/${POSTGRES_DB:-multicast}"
+      DB_FILE: "postgresql://postgres:5432/${POSTGRES_DB:-multicast}"
+      PGUSER: ${POSTGRES_USER:-caddy}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-blockcast}
     networks:
       relay:
         aliases:
@@ -568,10 +570,11 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-caddy} -d $${POSTGRES_DB:-multicast}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER:-caddy} -d $${POSTGRES_DB:-multicast}"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 60s
     labels:
       !!merge <<: *labels
       service.type: "postgres"
@@ -681,7 +684,9 @@ services:
     volumes:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
     environment:
-      DB_FILE: "postgresql://${POSTGRES_USER:-caddy}:${POSTGRES_PASSWORD:-blockcast}@127.0.0.1:5432/${POSTGRES_DB:-multicast}"
+      DB_FILE: "postgresql://127.0.0.1:5432/${POSTGRES_DB:-multicast}"
+      PGUSER: ${POSTGRES_USER:-caddy}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-blockcast}
       TO_URL: ${TO_URL:-https://to-origin.infra.blockcast.net}
     labels:
       !!merge <<: *labels
