@@ -174,6 +174,9 @@ pob_audit() {
          (if $pob.user != "999:999"
           then "FAIL  [\($label)] pob must run as 999:999"
           else empty end),
+         (if ($pob.group_add // []) != []
+          then "FAIL  [\($label)] pob must not inherit group_add: it has no Docker socket"
+          else empty end),
          (if [$pob.volumes[]? | "\(.target):\(.read_only // false)"] != ["/var/opt/magma/certs:true"]
           then "FAIL  [\($label)] pob may mount only the certs, read-only"
           else empty end),

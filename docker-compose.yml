@@ -96,6 +96,7 @@ services:
     command: /usr/bin/pob -logtostderr=true -v=0
     profiles: [managed]
     user: "999:999"
+    group_add: []  # no Docker socket here, so no socket group
     volumes:
       - ${HOME}/.blockcast/certs:/var/opt/magma/certs:ro
     ports:
