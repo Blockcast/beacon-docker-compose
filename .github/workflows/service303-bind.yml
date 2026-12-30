@@ -12,6 +12,9 @@ name: service303-bind
 #   - StopService is refused (grpc-status 7) and the relay keeps running
 # and the same for cast on the cast-s303 volume (BLO-53084): no TCP 50054
 # listener, GetServiceInfo grpc-status 0 for uid 999.
+# The cast checks run only when blockcast/cast can be pulled; if Docker Hub
+# denies the anonymous pull (private image) they are skipped with a warning, so
+# a green run without that warning is the only one that verified cast.
 
 on:
   pull_request:
@@ -118,9 +121,13 @@ jobs:
         run: |
           set -euo pipefail
           # blockcast/cast is private on Docker Hub and this public repository has no key for it.
-          if ! docker pull -q "blockcast/cast:$CAST_TAG"; then
-            echo "::warning::blockcast/cast:$CAST_TAG cannot be downloaded without a login, so the cast checks are skipped."
-            exit 0
+          if ! out=$(docker pull -q "blockcast/cast:$CAST_TAG" 2>&1); then
+            # Skip only on the registry's access denial; a 429, network error or mistyped tag must fail.
+            if echo "$out" | grep -qE 'pull access denied|repository does not exist or may require'; then
+              echo "::warning::blockcast/cast:$CAST_TAG is private on Docker Hub (pull access denied without a login), so the cast checks are skipped."
+              exit 0
+            fi
+            echo "FAIL: docker pull blockcast/cast:$CAST_TAG: $out"; exit 1
           fi
           CVOL="$(jq -r .name /tmp/cfg.json)_cast-s303"
           # Throwaway gateway cert: without one cast exits ~1s after binding,
