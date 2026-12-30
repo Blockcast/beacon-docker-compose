@@ -11,10 +11,9 @@ name: service303-bind
 #   - uid 999 (blockcastd's user) on the volume gets GetServiceInfo grpc-status 0
 #   - StopService is refused (grpc-status 7) and the relay keeps running
 # and the same for cast on the cast-s303 volume (BLO-53084): no TCP 50054
-# listener, GetServiceInfo grpc-status 0 for uid 999.
-# The cast checks run only when blockcast/cast can be pulled; if Docker Hub
-# denies the anonymous pull (private image) they are skipped with a warning, so
-# a green run without that warning is the only one that verified cast.
+# listener, GetServiceInfo grpc-status 0 for uid 999. While blockcast/cast is
+# private on Docker Hub the cast checks are skipped with a warning, so a green
+# run says nothing about cast unless its log shows "cast GetServiceInfo".
 
 on:
   pull_request:
@@ -121,13 +120,12 @@ jobs:
         run: |
           set -euo pipefail
           # blockcast/cast is private on Docker Hub and this public repository has no key for it.
+          # Any other pull error (rate limit, network, unknown tag) fails the step.
           if ! out=$(docker pull -q "blockcast/cast:$CAST_TAG" 2>&1); then
-            # Skip only on the registry's access denial; a 429, network error or mistyped tag must fail.
-            if echo "$out" | grep -qE 'pull access denied|repository does not exist or may require'; then
-              echo "::warning::blockcast/cast:$CAST_TAG is private on Docker Hub (pull access denied without a login), so the cast checks are skipped."
-              exit 0
-            fi
-            echo "FAIL: docker pull blockcast/cast:$CAST_TAG: $out"; exit 1
+            echo "$out"
+            grep -q 'pull access denied' <<<"$out" || { echo "FAIL: cannot pull blockcast/cast:$CAST_TAG"; exit 1; }
+            echo "::warning::blockcast/cast:$CAST_TAG is private on Docker Hub (pull access denied), so the cast checks are skipped."
+            exit 0
           fi
           CVOL="$(jq -r .name /tmp/cfg.json)_cast-s303"
           # Throwaway gateway cert: without one cast exits ~1s after binding,
