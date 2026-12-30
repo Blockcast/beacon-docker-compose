@@ -11,7 +11,9 @@ name: service303-bind
 #   - uid 999 (blockcastd's user) on the volume gets GetServiceInfo grpc-status 0
 #   - StopService is refused (grpc-status 7) and the relay keeps running
 # and the same for cast on the cast-s303 volume (BLO-53084): no TCP 50054
-# listener, GetServiceInfo grpc-status 0 for uid 999.
+# listener, GetServiceInfo grpc-status 0 for uid 999. While blockcast/cast is
+# private on Docker Hub the cast checks are skipped with a warning, so a green
+# run says nothing about cast unless its log shows "cast GetServiceInfo".
 
 on:
   pull_request:
@@ -100,19 +102,31 @@ jobs:
               -sS -v --http2-prior-knowledge --unix-socket /run/amt-s303/s303.sock -o /dev/null \
               -H 'content-type: application/grpc' -H 'te: trailers' \
               --data-binary @/void "http://localhost/magma.orc8r.Service303/$1" 2>&1 \
-              | grep -i 'grpc-status' | tail -1
+              | tee /tmp/call.log | { grep -i 'grpc-status:' || true; } | tail -1
           }
-          info=$(call GetServiceInfo); echo "GetServiceInfo: $info"
+          info=$(call GetServiceInfo) || { echo "FAIL: GetServiceInfo (exit $?): $info"; exit 1; }
+          echo "GetServiceInfo: $info"
           echo "$info" | grep -q 'grpc-status: 0' || { echo "FAIL: GetServiceInfo"; exit 1; }
-          stop=$(call StopService); echo "StopService: $stop"
+          stop=$(call StopService) || { echo "FAIL: StopService (exit $?): $stop"; exit 1; }
+          echo "StopService: $stop"
           echo "$stop" | grep -q 'grpc-status: 7' || { echo "FAIL: StopService not refused"; exit 1; }
           sleep 3
-          [ "$(docker inspect -f '{{.State.Running}}' relay-amt-relay)" = true ]
+          # RestartCount too: Running stays true through a policy restart.
+          state=$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' relay-amt-relay)
+          [ "$state" = 'true 0' ] || { echo "FAIL: amt-relay exited or restarted (running, restarts: $state)"; exit 1; }
           docker run --rm -v "$VOL:/s:ro" alpine test -S /s/s303.sock || { echo "FAIL: socket gone after StopService"; exit 1; }
 
       - name: cast serves Service303 on the socket, not on 50054
         run: |
           set -euo pipefail
+          # blockcast/cast is private on Docker Hub and this public repository has no key for it.
+          # Any other pull error (rate limit, network, unknown tag) fails the step.
+          if ! out=$(docker pull -q "blockcast/cast:$CAST_TAG" 2>&1); then
+            echo "$out"
+            grep -q 'pull access denied' <<<"$out" || { echo "FAIL: cannot pull blockcast/cast:$CAST_TAG"; exit 1; }
+            echo "::warning::blockcast/cast:$CAST_TAG is private on Docker Hub (pull access denied), so the cast checks are skipped."
+            exit 0
+          fi
           CVOL="$(jq -r .name /tmp/cfg.json)_cast-s303"
           # Throwaway gateway cert: without one cast exits ~1s after binding,
           # before a probe can land. Readable by cast's uid 999.
@@ -135,7 +149,7 @@ jobs:
               -sS -v --http2-prior-knowledge --unix-socket /run/cast-s303/s303.sock -o /dev/null \
               -H 'content-type: application/grpc' -H 'te: trailers' \
               --data-binary @/void "http://localhost/magma.orc8r.Service303/GetServiceInfo" 2>&1 \
-              | grep -i 'grpc-status' | tail -1 || true)
+              | tee /tmp/call.log | grep -i 'grpc-status:' | tail -1 || true)
             echo "$info" | grep -q 'grpc-status: 0' && break
             sleep 2
           done
@@ -143,6 +157,13 @@ jobs:
           echo "$info" | grep -q 'grpc-status: 0' || { echo "FAIL: cast GetServiceInfo over the socket"; docker logs cast 2>&1 | tail -40; exit 1; }
           sudo ss -ltnp | tee /tmp/ss-cast
           if grep -q ':50054 ' /tmp/ss-cast; then echo "FAIL: something listens on 50054"; exit 1; fi
+          # A dead cast listens on nothing. RestartCount too: Running stays true through a policy restart.
+          state=$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' cast)
+          [ "$state" = 'true 0' ] || { echo "FAIL: cast exited or restarted (running, restarts: $state)"; exit 1; }
+
+      - name: Last Service303 call, curl and docker output
+        if: failure()
+        run: cat /tmp/call.log || true
 
       - name: cast logs
         if: failure()
