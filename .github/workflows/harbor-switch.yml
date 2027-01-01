@@ -43,7 +43,7 @@ jobs:
           # fake <tag> <blockcastd body>
           fake() {
             printf '#!/bin/sh\n%s\n' "$2" > /tmp/reg/blockcastd
-            printf 'FROM alpine:3\nCOPY --chmod=755 blockcastd /usr/bin/blockcastd\nCOPY --chmod=755 blockcastd /usr/bin/beacond\nCOPY --chmod=755 blockcastd /usr/bin/control_proxy\n' \
+            printf 'FROM docker:29-cli\nRUN apk add --no-cache curl\nENTRYPOINT []\nCOPY --chmod=755 blockcastd /usr/bin/blockcastd\nCOPY --chmod=755 blockcastd /usr/bin/beacond\nCOPY --chmod=755 blockcastd /usr/bin/control_proxy\n' \
               | docker build -q -t "$1" -f - /tmp/reg >/dev/null
           }
           push() {
@@ -125,6 +125,17 @@ jobs:
           [ "$(docker inspect -f '{{.Id}}' blockcastd)" = "$before" ]
           cmp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
 
+          echo "== listed but the operator edited an image line: skipped and named, nothing edited"
+          fresh
+          printf '  control-proxy:\n    image: my/own:1\n' >> "$dir/docker-compose.override.yml"
+          cp "$dir/docker-compose.override.yml" /tmp/reg/edited
+          before=$(docker inspect -f '{{.Id}}' blockcastd)
+          run gw-test
+          grep -q 'skipped gw-test: operator-edited image line' /tmp/reg/log
+          [ "$(docker inspect -f '{{.Id}}' blockcastd)" = "$before" ]
+          cmp "$dir/docker-compose.override.yml" /tmp/reg/edited
+          [ ! -e "$dir/.harbor-switch.pending" ]
+
           echo "== listed: switches and keeps the override, group and environment"
           fresh
           run gw-test
@@ -154,6 +165,12 @@ jobs:
           [ "$(image control-proxy)" = "$old true" ]
           cmp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
           [ "$(wc -l < "$dir/.harbor-switch.failed")" = 2 ]
+          # Failures older than the retry window no longer count: the build is tried again.
+          awk '{print $1, 1}' "$dir/.harbor-switch.failed" > "$dir/f.old" && mv "$dir/f.old" "$dir/.harbor-switch.failed"
+          GATEWAY_ID=gw-test c up -d --no-deps --force-recreate harbor-switch
+          wait_for 60 done_ok "$(c ps -aq harbor-switch)"
+          rolled_back
+          [ "$(wc -l < "$dir/.harbor-switch.failed")" = 3 ]
 
           echo "== switch killed mid-settle: Docker restarts it and it recovers"
           fresh
@@ -178,7 +195,7 @@ jobs:
           docker rm -f blockcastd >/dev/null
           DOCKER_CONFIG=/tmp/reg/cfg docker pull -q $img >/dev/null
           id=$(docker image inspect -f '{{.Id}}' $img)
-          printf '%s\n%s\n' "$id" "$id" > "$dir/.harbor-switch.failed"
+          printf '%s %s\n%s %s\n' "$id" "$(date +%s)" "$id" "$(date +%s)" > "$dir/.harbor-switch.failed"
           : > "$dir/.harbor-switch.pending"
           { echo '--- # harbor-switch'
             echo 'services: # harbor-switch'

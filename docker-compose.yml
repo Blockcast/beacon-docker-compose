@@ -107,6 +107,7 @@ services:
       managed: "true"
       service.type: "beacond"
     # service_started, never completed: a failed switch must not stop beacond.
+    # harbor-switch runs beacond's own image, so this adds no pull beacond did not need already.
     depends_on:
       harbor-switch:
         condition: service_started
@@ -116,7 +117,8 @@ services:
   # the fleet has switched. No blockcast.node or managed label: compose_manager
   # would stop it as a disabled service.
   harbor-switch:
-    image: docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439
+    image: blockcast/cdn_gateway_go:stable # has docker, compose and curl: no Docker Hub image of its own
+    user: "0:0"
     profiles: [managed]
     restart: on-failure:3
     stop_grace_period: 3m
@@ -156,8 +158,9 @@ services:
         new=$$HARBOR_REGISTRY/beacon-gateway/cdn_gateway_go:stable
         override=$$dir/docker-compose.override.yml
         saved=$$dir/.harbor-switch.saved # the override as it was before the switch
-        failed=$$dir/.harbor-switch.failed # one line per failed try; two stop that build
+        failed=$$dir/.harbor-switch.failed # "<image id> <epoch>" per failed try; two inside SWITCH_RETRY_WINDOW stop that build
         cred=$$dir/harbor-pull.json
+        self=$$(docker inspect -f '{{.Config.Image}}' "$$(hostname)")
 
         running=$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null || true)
         [ -f "$$pending" ] || case $$running in "$$HARBOR_REGISTRY"/*) exit 0 ;; esac
@@ -227,21 +230,30 @@ services:
         if [ -f "$$pending" ]; then
           log "a switch was interrupted"
           policy always || true
-          if [ -n "$$listed" ] && [ "$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null)" = "$$new" ]; then
+          # Only a still-pinned override can mean a good build: a stripped one goes to rollback.
+          if [ -n "$$listed" ] && grep -q '# harbor-switch$$' "$$override" 2>/dev/null &&
+            [ "$$(docker inspect -f '{{.Config.Image}}' blockcastd 2>/dev/null)" = "$$new" ]; then
             nap "$${SWITCH_SETTLE:-90}"
             if verified; then finish; exit 0; fi
-            docker inspect -f '{{.Image}}' blockcastd >>"$$failed" || true
+            echo "$$(docker inspect -f '{{.Image}}' blockcastd) $$(date +%s)" >>"$$failed" || true
           fi
           rollback
           [ -z "$$listed" ] || nap "$${SWITCH_DELAY:-120}"
         fi
         [ -n "$$listed" ] || exit 0
 
+        # An operator-edited image line: a person moves this gateway by hand, the service edits nothing.
+        opimg=
+        [ ! -f "$$override" ] || [ -z "$$(grep -v '# harbor-switch$$' "$$override" | grep 'image:')" ] || opimg=$$override
+        [ -n "$$opimg" ] || [ -z "$$(grep -E 'image:.*cdn_gateway_go' "$$base" |
+          grep -Ev 'image:[[:space:]]*(docker\.io/)?blockcast/cdn_gateway_go:(stable|latest)[[:space:]]*(#.*)?$$')" ] || opimg=$$base
+        [ -z "$$opimg" ] || { log "skipped $${GATEWAY_ID:-unset}: operator-edited image line in $$opimg; move it by hand"; exit 0; }
+
         fetch() {
           (
             umask 077
             docker run --rm --log-driver none -u 0 -v "$$HOME/.blockcast/certs:/certs:ro" \
-              curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40 \
+              --entrypoint curl "$$self" \
               -sSf --max-time 60 -X POST --cert /certs/gateway.crt --key /certs/gateway.key \
               "$$HARBOR_CREDENTIAL_URL" >"$$cred.tmp"
           ) &&
@@ -264,8 +276,9 @@ services:
         docker run --rm --network none --entrypoint grep "$$new" -q harbor-pull.json /usr/bin/blockcastd ||
           { log "$$new has no Harbor login (magma#2990), not switching"; exit 1; }
         id=$$(docker image inspect -f '{{.Id}}' "$$new")
-        tries=$$(grep -cx "$$id" "$$failed" 2>/dev/null || true)
-        [ "$${tries:-0}" -lt 2 ] || { log "this build already failed here twice"; exit 0; }
+        since=$$(( $$(date +%s) - $${SWITCH_RETRY_WINDOW:-86400} ))
+        tries=$$(awk -v id="$$id" -v s="$$since" '$$1 == id && $$2 > s' "$$failed" 2>/dev/null | wc -l)
+        [ "$$tries" -lt 2 ] || { log "this build already failed here twice in the last $${SWITCH_RETRY_WINDOW:-86400}s"; exit 0; }
 
         # A second YAML document leaves the other override lines untouched.
         strip
@@ -280,7 +293,7 @@ services:
 
         : >"$$pending"
         policy always
-        trap 'set +e; echo "$$id" >>"$$failed"; rollback' EXIT
+        trap 'set +e; echo "$$id $$(date +%s)" >>"$$failed"; rollback' EXIT
         mv "$$override.new" "$$override"
         dc "$$override" up -d --no-deps blockcastd
         nap "$${SWITCH_SETTLE:-90}"
