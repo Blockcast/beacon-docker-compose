@@ -1,0 +1,294 @@
+name: harbor-switch
+
+# Runs the one-shot harbor-switch service (BLO-63991) for real, against a local
+# password-protected registry standing in for Harbor. Delete with the service.
+
+on:
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - docker-compose.relay.yml
+      - .github/workflows/harbor-switch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  switch:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Switch, refuse and roll back
+        run: |
+          cat > /tmp/test.sh <<'SH'
+          set -euo pipefail
+          reg=localhost:5000
+          img=$reg/beacon-gateway/cdn_gateway_go:stable
+          export HOME="$RUNNER_TEMP/gw"
+          dir="$HOME/.blockcast/compose"
+          export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+
+          mkdir -p /tmp/reg
+          docker run --rm --entrypoint htpasswd httpd:2 -Bbn 'robot$gw' s3cret > /tmp/reg/htpasswd
+          docker run -d --name registry --restart always -p 5000:5000 -v /tmp/reg:/auth -e REGISTRY_AUTH=htpasswd \
+            -e REGISTRY_AUTH_HTPASSWD_REALM=r -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2
+          sleep 3
+
+          # fake <tag> <blockcastd body>
+          fake() {
+            printf '#!/bin/sh\n%s\n' "$2" > /tmp/reg/blockcastd
+            printf 'FROM docker:29-cli\nRUN apk add --no-cache curl\nENTRYPOINT []\nCOPY --chmod=755 blockcastd /usr/bin/blockcastd\nCOPY --chmod=755 blockcastd /usr/bin/beacond\nCOPY --chmod=755 blockcastd /usr/bin/control_proxy\n' \
+              | docker build -q -t "$1" -f - /tmp/reg >/dev/null
+          }
+          push() {
+            echo s3cret | DOCKER_CONFIG=/tmp/reg/cfg docker login $reg -u 'robot$gw' --password-stdin >/dev/null
+            DOCKER_CONFIG=/tmp/reg/cfg docker push -q $img >/dev/null
+            docker rmi $img >/dev/null
+          }
+          old=blockcast/cdn_gateway_go:stable
+          fake $old 'trap "exit 0" TERM; sleep infinity & wait'
+
+          c() {
+            docker compose -p beacon-docker-compose --project-directory "$dir" \
+              -f "$dir/docker-compose.yml" -f "$dir/docker-compose.relay.yml" \
+              -f "$dir/docker-compose.override.yml" --profile managed "$@"
+          }
+          fresh() {
+            docker rm -f blockcastd beacond control-proxy >/dev/null 2>&1 || true
+            docker ps -aq --filter label=com.docker.compose.service=harbor-switch | xargs -r docker rm -f >/dev/null
+            docker rm -f control-proxy >/dev/null 2>&1 || true
+            sudo rm -rf "$HOME"
+            mkdir -p "$dir" "$HOME/.blockcast/certs" "$HOME/.blockcast/snowflake"
+            cp docker-compose.yml docker-compose.relay.yml "$dir/"
+            printf '{"username":"robot$gw","password":"s3cret"}' > "$dir/harbor-pull.json"
+            cat > "$dir/docker-compose.override.yml" <<YML
+          # operator comment
+          services:
+            blockcastd:
+              environment:
+                KEEP_ME: \${KEEP_ME:-kept}
+            harbor-switch:
+              environment:
+                HARBOR_SWITCH_ALLOW: "other-gw gw-test"
+                HARBOR_REGISTRY: $reg
+                SWITCH_DELAY: "0"
+                SWITCH_SETTLE: "15"
+          YML
+            cp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
+            c up -d --no-deps blockcastd
+          }
+          # run <gateway id>: what compose_manager does each hour, then wait for the one-shot.
+          run() {
+            GATEWAY_ID=$1 c up -d beacond
+            sw=$(c ps -aq harbor-switch)
+            for _ in $(seq 60); do
+              state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$sw")
+              [ "$state" != "exited 0" ] || break
+              sleep 3
+            done
+            docker logs "$sw" 2>&1 | tee /tmp/reg/log
+            [ "$state" = "exited 0" ]
+            if grep -q s3cret /tmp/reg/log; then echo 'secret in log'; return 1; fi
+          }
+          image() { docker inspect -f '{{.Config.Image}} {{.State.Running}}' "${1:-blockcastd}"; }
+          # wait_for <seconds/3> <command...>
+          wait_for() {
+            n=$1; shift
+            for _ in $(seq "$n"); do if "$@" 2>/dev/null; then return 0; fi; sleep 3; done
+            echo "timed out: $*"; docker ps -a; ls -a "$dir"
+            docker ps -aq --filter label=com.docker.compose.service=harbor-switch |
+              xargs -r docker inspect -f '{{.Id}} {{json .HostConfig.RestartPolicy}} {{json .State}} restarts={{.RestartCount}}'
+            sudo journalctl -u docker --since -6min --no-pager | grep -iE 'shut|restart|stop|kill|harbor|error' | tail -40
+            docker ps -aq --filter label=com.docker.compose.service=harbor-switch | xargs -rn1 docker logs
+            return 1
+          }
+          rolled_back() { [ ! -e "$dir/.harbor-switch.pending" ] && [ "$(image)" = "$old true" ]; }
+          settling() { [ -e "$dir/.harbor-switch.pending" ] && docker inspect -f '{{.Config.Image}}' blockcastd | grep -qx "$img"; }
+          policy() { docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$(c ps -aq harbor-switch)"; }
+          done_ok() { [ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$1")" = "exited 0" ]; }
+          in_compose_dir() {
+            files=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' blockcastd)
+            case ${files%/*} in */.blockcast/compose) ;; *) echo "bad config_files: $files"; return 1 ;; esac
+          }
+
+          echo "== not listed: nothing changes"
+          fake $img 'trap "exit 0" TERM; sleep infinity & wait # harbor-pull.json'; push
+          fresh
+          before=$(docker inspect -f '{{.Id}}' blockcastd)
+          run gw-other
+          [ "$(docker inspect -f '{{.Id}}' blockcastd)" = "$before" ]
+          cmp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
+
+          echo "== listed but the operator edited an image line: skipped and named, nothing edited"
+          fresh
+          printf '  control-proxy:\n    image: my/own:1\n' >> "$dir/docker-compose.override.yml"
+          cp "$dir/docker-compose.override.yml" /tmp/reg/edited
+          before=$(docker inspect -f '{{.Id}}' blockcastd)
+          run gw-test
+          grep -q 'skipped gw-test: operator-edited image line' /tmp/reg/log
+          [ "$(docker inspect -f '{{.Id}}' blockcastd)" = "$before" ]
+          cmp "$dir/docker-compose.override.yml" /tmp/reg/edited
+          [ ! -e "$dir/.harbor-switch.pending" ]
+
+          echo "== listed: switches and keeps the override, group and environment"
+          fresh
+          run gw-test
+          [ "$(image)" = "$img true" ]
+          head -c "$(wc -c < /tmp/reg/override.orig)" "$dir/docker-compose.override.yml" | cmp - /tmp/reg/override.orig
+          sed '/# harbor-switch$/d' "$dir/docker-compose.override.yml" | cmp - /tmp/reg/override.orig
+          [ ! -e "$dir/.harbor-switch.pending" ]
+          [ "$(policy)" = on-failure ]
+          [ "$(docker inspect -f '{{range .HostConfig.GroupAdd}}{{.}}{{end}}' blockcastd)" = "$DOCKER_GID" ]
+          docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' blockcastd | grep -qx KEEP_ME=kept
+          # compose_manager's migration check needs the last config file in .blockcast/compose.
+          in_compose_dir
+          id=$(docker inspect -f '{{.Id}}' blockcastd)
+          run gw-test
+          [ "$(docker inspect -f '{{.Id}}' blockcastd)" = "$id" ]
+
+          echo "== new build crashes: rolls back all three services, tries that build twice only"
+          docker rmi $img >/dev/null 2>&1 || true
+          fake $img 'exit 1 # harbor-pull.json'; push
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          wait_for 30 settling
+          GATEWAY_ID=gw-test c up -d control-proxy beacond # what the new blockcastd's reconcile does
+          wait_for 60 done_ok "$(c ps -aq harbor-switch)"
+          rolled_back
+          [ "$(image beacond)" = "$old true" ]
+          [ "$(image control-proxy)" = "$old true" ]
+          cmp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
+          [ "$(wc -l < "$dir/.harbor-switch.failed")" = 2 ]
+          # Failures older than the retry window no longer count: the build is tried again.
+          awk '{print $1, 1}' "$dir/.harbor-switch.failed" > "$dir/f.old" && mv "$dir/f.old" "$dir/.harbor-switch.failed"
+          GATEWAY_ID=gw-test c up -d --no-deps --force-recreate harbor-switch
+          wait_for 60 done_ok "$(c ps -aq harbor-switch)"
+          rolled_back
+          [ "$(wc -l < "$dir/.harbor-switch.failed")" = 3 ]
+
+          echo "== switch killed mid-settle: Docker restarts it and it recovers"
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          wait_for 30 settling
+          [ "$(policy)" = always ]
+          sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(c ps -aq harbor-switch)")"
+          wait_for 80 done_ok "$(c ps -aq harbor-switch)"
+          rolled_back
+          docker logs "$(c ps -aq harbor-switch)" 2>&1 | grep 'a switch was interrupted'
+
+          echo "== Docker restarted mid-settle, as on a reboot"
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          wait_for 30 settling
+          sudo systemctl restart docker
+          wait_for 30 docker info
+          wait_for 80 rolled_back
+
+          echo "== interrupted recreate: no blockcastd, build already failed, operator edit kept"
+          fresh
+          docker rm -f blockcastd >/dev/null
+          DOCKER_CONFIG=/tmp/reg/cfg docker pull -q $img >/dev/null
+          id=$(docker image inspect -f '{{.Id}}' $img)
+          printf '%s %s\n%s %s\n' "$id" "$(date +%s)" "$id" "$(date +%s)" > "$dir/.harbor-switch.failed"
+          : > "$dir/.harbor-switch.pending"
+          { echo '--- # harbor-switch'
+            echo 'services: # harbor-switch'
+            echo "  blockcastd: {image: $img} # harbor-switch"
+            echo '# added by the operator later'
+          } >> "$dir/docker-compose.override.yml"
+          run gw-test
+          rolled_back
+          { cat /tmp/reg/override.orig; echo '# added by the operator later'; } | cmp - "$dir/docker-compose.override.yml"
+
+          echo "== by hand on one gateway, no override file, crashing build"
+          mkdir -p /tmp/reg/tmp; cp docker-compose.yml /tmp/reg/tmp/
+          by_hand() {
+            GATEWAY_ID=gw-test docker compose -p harbor-test -f /tmp/reg/tmp/docker-compose.yml --profile managed \
+              run --no-deps -e HARBOR_SWITCH_ALLOW=gw-test -e GATEWAY_ID=gw-test \
+              -e HARBOR_REGISTRY=$reg -e SWITCH_DELAY=0 -e SWITCH_SETTLE=15 "$@" harbor-switch
+          }
+          one_shot() { docker ps -aq --filter label=com.docker.compose.project=harbor-test; }
+          no_override() {
+            fresh
+            rm "$dir/docker-compose.override.yml"
+            docker compose -p beacon-docker-compose --project-directory "$dir" -f "$dir/docker-compose.yml" up -d blockcastd
+          }
+          no_override
+          by_hand || true
+          wait_for 60 done_ok "$(one_shot)"
+          rolled_back
+          [ "$(cat "$dir/docker-compose.override.yml")" = 'services: {}' ]
+          in_compose_dir
+
+          echo "== by hand on one gateway, good build"
+          docker rmi $img >/dev/null 2>&1 || true
+          fake $img 'trap "exit 0" TERM; sleep infinity & wait # harbor-pull.json'; push
+          no_override
+          by_hand
+          [ "$(image)" = "$img true" ]
+          in_compose_dir
+
+          echo "== delisted mid-switch, and an operator edit that breaks the stripped file"
+          no_override
+          docker rm -f blockcastd >/dev/null
+          : > "$dir/.harbor-switch.pending"
+          echo 'services: {}' > "$dir/.harbor-switch.saved"
+          printf '%s\n' 'services: {}' '--- # harbor-switch' 'services: # harbor-switch' \
+            "  blockcastd: {image: $img} # harbor-switch" '  extra:' '    image: alpine:3' \
+            > "$dir/docker-compose.override.yml"
+          by_hand -e HARBOR_SWITCH_ALLOW=other-gw
+          rolled_back
+          [ "$(cat "$dir/docker-compose.override.yml")" = 'services: {}' ]
+          grep -qx '  extra:' "$dir/docker-compose.override.yml.rejected"
+
+          echo "== recreated mid-settle, then a second instance: both leave the good switch alone"
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          wait_for 30 settling
+          GATEWAY_ID=gw-test c up -d --no-deps --force-recreate harbor-switch
+          by_hand 2>&1 | tee /tmp/reg/log2
+          if grep -q 'a switch was interrupted' /tmp/reg/log2; then echo 'second instance did not wait'; exit 1; fi
+          wait_for 60 done_ok "$(c ps -aq harbor-switch)"
+          docker logs "$(c ps -aq harbor-switch)" 2>&1 | grep 'a switch was interrupted'
+          [ "$(image)" = "$img true" ]
+          [ ! -e "$dir/.harbor-switch.pending" ] && [ ! -s "$dir/.harbor-switch.failed" ]
+
+          echo "== rejected credential: kept unless a fetched one replaces it"
+          python3 -c '
+          import http.server as h
+          class S(h.BaseHTTPRequestHandler):
+              def do_POST(s):
+                  s.send_response(200); s.end_headers()
+                  s.wfile.write(b"{\"username\":\"robot$gw\",\"password\":\"s3cret\"}")
+          h.HTTPServer(("0.0.0.0", 8099), S).serve_forever()
+          ' >/dev/null 2>&1 &
+          bad='{"username":"robot$gw","password":"wrong"}'
+          fresh
+          printf '%s' "$bad" > "$dir/harbor-pull.json"
+          if by_hand -e HARBOR_CREDENTIAL_URL=http://172.17.0.1:1; then echo 'login should fail'; exit 1; fi
+          [ "$(cat "$dir/harbor-pull.json")" = "$bad" ]
+          docker rm -f $(one_shot) >/dev/null
+          by_hand -e HARBOR_CREDENTIAL_URL=http://172.17.0.1:8099 2>&1 | tee /tmp/reg/log2
+          if grep -q s3cret /tmp/reg/log2; then echo 'secret in log'; exit 1; fi
+          sudo grep -q s3cret "$dir/harbor-pull.json"
+          [ "$(image)" = "$img true" ]
+
+
+          echo "== image without the Harbor login: refused"
+          docker rm -f blockcastd >/dev/null; docker rmi $img >/dev/null 2>&1 || true
+          fake $img 'trap "exit 0" TERM; sleep infinity & wait'; push
+          fresh
+          GATEWAY_ID=gw-test c up -d beacond
+          sleep 30
+          docker logs "$(c ps -aq harbor-switch)" 2>&1 | grep 'has no Harbor login'
+          [ "$(image)" = "$old true" ]
+          cmp "$dir/docker-compose.override.yml" /tmp/reg/override.orig
+          echo PASS
+          SH
+          bash /tmp/test.sh
